@@ -92,9 +92,20 @@ public final class GlassUi {
     }
 
     public static void hardenTree(android.view.View root) {
+        hardenTree(root, false);
+    }
+
+    /**
+     * allowPartialObscured is for app chrome and non-security dialogs (site
+     * top bar, lock-unlock button, settings, add-to-desktop, URL input): the
+     * app's own always-on-top shortcut float makes whole windows "partially
+     * obscured" even when the touch is nowhere near it. Wallet/auth/signature
+     * dialogs must keep rejecting those (they use the one-arg overload).
+     */
+    public static void hardenTree(android.view.View root, boolean allowPartialObscured) {
         if (root == null) return;
         root.setFilterTouchesWhenObscured(true);
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
+        if (android.os.Build.VERSION.SDK_INT >= 29 && !allowPartialObscured) {
             root.setOnTouchListener((v, event) -> {
                 // setFilterTouchesWhenObscured only covers fully obscured windows on
                 // older implementations; reject partially obscured touches too.
@@ -104,8 +115,22 @@ public final class GlassUi {
         }
         if (root instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) root;
-            for (int i = 0; i < g.getChildCount(); i++) hardenTree(g.getChildAt(i));
+            for (int i = 0; i < g.getChildCount(); i++) hardenTree(g.getChildAt(i), allowPartialObscured);
         }
+    }
+
+    /**
+     * API 31+: hide TYPE_APPLICATION_OVERLAY windows owned by OTHER apps while
+     * this window is visible. Our own shortcut float is the same UID and stays
+     * visible; this closes third-party tapjacking on the surfaces that allow
+     * partially obscured touches.
+     */
+    public static void hideOtherOverlays(Window window) {
+        if (window == null) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 31)
+                window.setHideOverlayWindows(true);
+        } catch (Throwable ignored) {}
     }
 
     /** Activity FLAG_SECURE does not propagate to a Dialog's own window. */

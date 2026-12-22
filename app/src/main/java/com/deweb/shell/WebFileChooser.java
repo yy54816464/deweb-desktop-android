@@ -68,6 +68,15 @@ public class WebFileChooser {
         }
     }
 
+    /** Finish a pending picker when the host Activity is going away. */
+    public void cancel() {
+        ValueCallback<Uri[]> pending = callback;
+        callback = null;
+        if (pending != null) {
+            try { pending.onReceiveValue(null); } catch (Throwable ignored) {}
+        }
+    }
+
     public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode != REQUEST || callback == null) return false;
         Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);

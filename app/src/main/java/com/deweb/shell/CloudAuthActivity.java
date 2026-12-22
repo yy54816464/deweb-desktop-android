@@ -49,6 +49,7 @@ public class CloudAuthActivity extends Activity {
     private boolean membershipMode;
     private boolean connectConfirmed;
     private boolean connectPromptShown;
+    private boolean walletLoadRetried;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     @Override
@@ -69,6 +70,7 @@ public class CloudAuthActivity extends Activity {
         shade.addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(shade);
+        GlassUi.hideOtherOverlays(getWindow());
 
         statusView = new TextView(this);
         statusView.setTextColor(0xFFE6F2EA);
@@ -97,16 +99,35 @@ public class CloudAuthActivity extends Activity {
         if (membershipMode) statusView.setVisibility(View.GONE);
         statusView.setText("正在加载钱包服务…");
         try {
+            SharedPreferences authSp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
+            boolean resetSession = SiteActivity.hasWalletReset(this, "desk");
             host = new WalletHost(this, root, new WalletHost.Listener() {
                 @Override public void onWalletEvent(String type, JSONObject msg) {
                     if ("focus".equals(type)) return;
+                    if ("wallet_reset_done".equals(type)) {
+                        if (msg.optBoolean("ok"))
+                            SiteActivity.clearWalletReset(CloudAuthActivity.this, "desk");
+                        return;
+                    }
                     if ("membership_changed".equals(type)) refreshMembership();
                 }
                 @Override public void onWalletDebug(String text) {
                     if (text != null && text.startsWith("DEWEBDBG ")) status(text.substring(8).trim());
                 }
                 @Override public void onOpenUrl(Uri uri) { openExternal(uri); }
+                @Override public void onLoadFailed() {
+                    if (!walletLoadRetried && !finished) {
+                        walletLoadRetried = true;
+                        status("钱包初始化失败，正在重试…");
+                        try {
+                            host.start(resetSession);
+                            return;
+                        } catch (Throwable ignored) {}
+                    }
+                    fail("钱包初始化失败，请重新打开钱包");
+                }
                 @Override public void onReady() {
+                    if (finished) return;
                     if (membershipMode) {
                         status("会员中心已就绪");
                         host.evaluate("window.__dewebOpenMembership && window.__dewebOpenMembership()");
@@ -120,7 +141,7 @@ public class CloudAuthActivity extends Activity {
                         if (message != null) {
                             status("请确认云同步登录");
                             showGlassDialog("DeWEB 云同步登录",
-                                    "接下来只签名一次云同步登录消息，不会发起交易，也不会授权代币。",
+                                    "签名内容：\n\n" + message + "\n\n只签名一次云同步登录消息，不会发起交易，也不会授权代币。",
                                     "继续", () -> {
                                         connectConfirmed = true;
                                         prepareConnect();
@@ -136,10 +157,7 @@ public class CloudAuthActivity extends Activity {
                         }
                     }
                 }
-            });
-            SharedPreferences authSp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
-            boolean resetSession = authSp.getBoolean("wallet_reset_pending", false);
-            if (resetSession) authSp.edit().remove("wallet_reset_pending").apply();
+            }, "desk");
             host.start(resetSession);
             statusView.bringToFront();
             close.bringToFront();
@@ -247,6 +265,7 @@ public class CloudAuthActivity extends Activity {
         dialog.setCanceledOnTouchOutside(false);
         dialog.setOnCancelListener(d -> cancel("User cancelled"));
         dialog.show();
+        GlassUi.hideOtherOverlays(dialog.getWindow());
         GlassUi.secureDialog(dialog, shouldSecureWindow());
         Window win = dialog.getWindow();
         if (win != null) {
@@ -291,7 +310,7 @@ public class CloudAuthActivity extends Activity {
 
     private static boolean isValidCloudSignMessage(String message) {
         if (message == null || message.length() > 420) return false;
-        return message.matches("^DeWEB Cloud Sync\\nAddress: 0x[0-9a-fA-F]{40}\\nNonce: [0-9a-fA-F]{32}\\nIssued At: [^\\n]+\\n(?:Origin: [^\\n]{1,200}\\n)?Chain: BSC$");
+        return message.matches("^DeWEB Cloud Sync\\nAddress: 0x[0-9a-fA-F]{40}\\nNonce: [0-9a-fA-F]{32}\\nIssued At: \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\\nChain: BSC$");
     }
 
     private static String cloudMessageAddress(String message) {
@@ -311,7 +330,7 @@ public class CloudAuthActivity extends Activity {
             }
             if (!connectConfirmed) {
                 showGlassDialog("DeWEB 云同步登录",
-                        "接下来只签名一次云同步登录消息，不会发起交易，也不会授权代币。",
+                        "签名内容：\n\n" + message + "\n\n只签名一次云同步登录消息，不会发起交易，也不会授权代币。",
                         "继续", () -> { connectConfirmed = true; prepareSign(); });
                 return;
             }

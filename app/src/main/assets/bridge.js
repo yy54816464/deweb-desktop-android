@@ -4,8 +4,24 @@
   // Wallet provider is top-frame only. Third-party iframes must never receive it.
   if (window.top !== window) return;
   if (window.__dewebBridgeInstalled) return;
-  window.__dewebBridgeInstalled = true;
-  if (!window.dewebBridge) return;
+  if (!window.dewebBridge) {
+    // The native listener is normally present at document-start, but a
+    // delayed WebView bridge must not permanently suppress the provider.
+    var retry = 0;
+    var timer = setInterval(function () {
+      if (window.dewebBridge) {
+        clearInterval(timer);
+        installBridge();
+      } else if (++retry >= 300) {
+        clearInterval(timer);
+      }
+    }, 100);
+    return;
+  }
+  installBridge();
+  function installBridge() {
+    if (window.__dewebBridgeInstalled || !window.dewebBridge) return;
+    window.__dewebBridgeInstalled = true;
 
   var pending = new Map();
   var seq = 0;
@@ -31,10 +47,21 @@
   function request(method, params) {
     return new Promise(function (resolve, reject) {
       var id = frameSalt + '-r' + (++seq);
-      var timer = setTimeout(function () {
-        pending.delete(id);
-        reject(Object.assign(new Error('bridge timeout'), { code: -32603 }));
-      }, 15000);
+      // Interactive methods wait for the user inside the native wallet (up to
+      // 180s there). A 15s JS timer would fire first and make the dApp retry,
+      // producing a duplicate transaction. Keep those alive longer.
+      var interactive = /^(eth_requestAccounts|wallet_requestPermissions|wallet_switchEthereumChain|eth_sendTransaction|personal_sign|eth_signTypedData_v4)$/.test(method);
+      // Interactive methods wait for the user. Never reject them on a timer:
+      // a native/JS timeout can fire while OKX later confirms, making the dApp
+      // retry a transaction that already went through. Cancellation is
+      // explicit (user cancel / lock), and read-only calls keep 15s.
+      var timer = null;
+      if (!interactive) {
+        timer = setTimeout(function () {
+          pending.delete(id);
+          reject(Object.assign(new Error('bridge timeout'), { code: -32603 }));
+        }, 15000);
+      }
       pending.set(id, { resolve: resolve, reject: reject, timer: timer, method: method });
       try {
         window.dewebBridge.postMessage(JSON.stringify({ id: id, method: method, params: params || [] }));
@@ -83,6 +110,15 @@
             params: [String(url || ''), String(chain || 'web')]
           }));
         } catch (e) {}
+      },
+      pinSite: function (url, title, chain) {
+        try {
+          window.dewebBridge.postMessage(JSON.stringify({
+            id: frameSalt + '-native-pin-' + Date.now(),
+            method: 'deweb_pin_site',
+            params: [String(url || ''), String(title || ''), String(chain || 'web')]
+          }));
+        } catch (e) {}
       }
     };
   }
@@ -125,7 +161,23 @@
 
   try {
     var eip6963Info = {
-      uuid: 'deweb-android-wallet-0001',
+      uuid: (function () {
+        try {
+          if (crypto.randomUUID) return crypto.randomUUID();
+        } catch (e) {}
+        try {
+          var b = crypto.getRandomValues(new Uint8Array(16));
+          b[6] = (b[6] & 0x0f) | 0x40;
+          b[8] = (b[8] & 0x3f) | 0x80;
+          var h = Array.prototype.map.call(b, function (x) {
+            return ('0' + x.toString(16)).slice(-2);
+          }).join('');
+          return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) +
+                 '-' + h.slice(16, 20) + '-' + h.slice(20);
+        } catch (e) {
+          return '00000000-0000-4000-8000-' + String(Date.now()).slice(-12);
+        }
+      })(),
       name: 'DeWEB Wallet',
       icon: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Ccircle cx=%2216%22 cy=%2216%22 r=%2214%22 fill=%22%233DFFC0%22/%3E%3C/svg%3E',
       rdns: 'com.deweb.wallet'
@@ -242,4 +294,5 @@
     try { window.okexwallet = provider; } catch (e) {}
     window.dispatchEvent(new Event('ethereum#initialized'));
   } catch (e) {}
+  }
 })();

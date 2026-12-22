@@ -46,8 +46,8 @@
     walletChainChanged: function (chainId) {
       send({ type: 'chain', chainId: chainId });
     },
-    focusWallet: function () {
-      send({ type: 'focus' });
+    focusWallet: function (windowId) {
+      send({ type: 'focus', windowId: String(windowId || '') });
     },
     debug: function (message) {
       send({ type: 'debug', message: String(message || '') });
@@ -55,8 +55,11 @@
     membershipChanged: function () {
       send({ type: 'membership_changed' });
     },
+    resetDone: function (ok, message) {
+      send({ type: 'wallet_reset_done', ok: !!ok, message: String(message || '') });
+    },
     rpc: function () {
-      return Promise.resolve(null);
+      return Promise.reject(new Error('native rpc unavailable'));
     }
   };
 
@@ -65,9 +68,9 @@
   window.__dewebWalletRequest = function (req) {
     try {
       if (window.__dewebWalletHandler) window.__dewebWalletHandler(req);
-      else send({ type: 'error', message: 'wallet handler not ready' });
+      else send({ id: req && req.id, error: { code: -32603, message: 'wallet handler not ready' } });
     } catch (e) {
-      send({ type: 'error', message: String(e && e.message || e) });
+      send({ id: req && req.id, error: { code: -32603, message: String(e && e.message || e) } });
     }
   };
 })();

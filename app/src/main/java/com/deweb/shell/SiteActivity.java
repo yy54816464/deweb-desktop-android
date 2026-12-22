@@ -27,7 +27,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.util.Base64;
 import android.util.Log;
 import android.util.Rational;
 import android.view.Gravity;
@@ -38,9 +37,14 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
@@ -89,8 +93,105 @@ public class SiteActivity extends Activity {
     private static final Map<String, String> SCREENSHOT_STATES = new java.util.concurrent.ConcurrentHashMap<>();
     private static final String MAIN_URL = "https://app.dewebdesk.link/?v=cloud-ui-1";
     private static final Set<String> BG_ORIGINS = new HashSet<>(Arrays.asList("https://app.dewebdesk.link", "https://dewebdesk.link"));
-    private static final String WALLET_ORIGIN = "https://appassets.androidplatform.net";
-    private static final String WALLET_URL = WALLET_ORIGIN + "/assets/wallet/android-wallet.html?v=local1";
+    // Each wallet namespace gets its own virtual origin. WebView localStorage
+    // is per-origin, so this is what keeps a shortcut wallet separate from the
+    // Desk wallet (and lets each keep its own OKX session).
+    private static final String WALLET_KNOWN_NS = "wallet_known_namespaces";
+    private static final String WALLET_RESET_NS = "wallet_reset_namespaces";
+    private static final Object WALLET_NS_LOCK = new Object();
+    private String walletHost;
+    private String walletOrigin;
+    private String walletUrl;
+    private String walletNamespace = "desk";
+
+    public static String walletHostFor(String namespace) {
+        return "wallet-" + shortHash(namespace == null || namespace.isEmpty() ? "desk" : namespace)
+                + ".deweb.local";
+    }
+
+    public static boolean isWalletVirtualHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(java.util.Locale.ROOT);
+        return h.startsWith("wallet-") && h.endsWith(".deweb.local");
+    }
+
+    public static void registerWalletNamespace(Context context, String namespace) {
+        if (context == null || namespace == null || namespace.isEmpty()) return;
+        synchronized (WALLET_NS_LOCK) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences("deweb_shell", MODE_PRIVATE);
+                Set<String> known = new HashSet<>(sp.getStringSet(WALLET_KNOWN_NS, new HashSet<>()));
+                if (known.add(namespace)) {
+                    sp.edit().putStringSet(WALLET_KNOWN_NS, known).apply();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void markWalletNamespaceForReset(Context context, String namespace) {
+        if (context == null || namespace == null || namespace.isEmpty()) return;
+        registerWalletNamespace(context, namespace);
+        synchronized (WALLET_NS_LOCK) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences("deweb_shell", MODE_PRIVATE);
+                Set<String> reset = new HashSet<>(sp.getStringSet(WALLET_RESET_NS, new HashSet<>()));
+                if (reset.add(namespace)) {
+                    sp.edit().putStringSet(WALLET_RESET_NS, reset).apply();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static void markAllWalletNamespacesForReset(Context context) {
+        if (context == null) return;
+        synchronized (WALLET_NS_LOCK) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences("deweb_shell", MODE_PRIVATE);
+                Set<String> known = new HashSet<>(sp.getStringSet(WALLET_KNOWN_NS, new HashSet<>()));
+                known.add("desk");
+                Set<String> reset = new HashSet<>(sp.getStringSet(WALLET_RESET_NS, new HashSet<>()));
+                reset.addAll(known);
+                sp.edit().putStringSet(WALLET_RESET_NS, reset).apply();
+            } catch (Throwable ignored) {}
+        }
+        // Also cover namespaces created before this registry existed (e.g.
+        // 435) and shortcut namespaces never opened again.
+        if (Build.VERSION.SDK_INT >= 27) {
+            try {
+                WebStorage.getInstance().getOrigins(new ValueCallback<Map>() {
+                    @Override public void onReceiveValue(Map origins) {
+                        if (origins == null) return;
+                        for (Object key : origins.keySet()) {
+                            try {
+                                String origin = String.valueOf(key);
+                                if (isWalletVirtualHost(Uri.parse(origin).getHost()))
+                                    WebStorage.getInstance().deleteOrigin(origin);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean hasWalletReset(Context context, String namespace) {
+        if (context == null || namespace == null) return false;
+        try {
+            SharedPreferences sp = context.getSharedPreferences("deweb_shell", MODE_PRIVATE);
+            return sp.getStringSet(WALLET_RESET_NS, new HashSet<>()).contains(namespace);
+        } catch (Throwable t) { return false; }
+    }
+
+    public static void clearWalletReset(Context context, String namespace) {
+        if (context == null || namespace == null) return;
+        synchronized (WALLET_NS_LOCK) {
+            try {
+                SharedPreferences sp = context.getSharedPreferences("deweb_shell", MODE_PRIVATE);
+                Set<String> reset = new HashSet<>(sp.getStringSet(WALLET_RESET_NS, new HashSet<>()));
+                if (reset.remove(namespace)) sp.edit().putStringSet(WALLET_RESET_NS, reset).apply();
+            } catch (Throwable ignored) {}
+        }
+    }
     private FrameLayout rootFrame;
     private FrameLayout siteCanvas;
     private WebView mainBackground;
@@ -108,6 +209,23 @@ public class SiteActivity extends Activity {
     private static final int REQ_UNLOCK = 7001;
     private static final int REQ_OVERLAY = 7002;
     private final ArrayList<FloatingSession> floatingSessions = new ArrayList<>();
+    private boolean shortcutFloatingPending;
+    // Shortcut windows stay on the mobile UA (Cloudflare Turnstile), but must
+    // still get the wallet bridge; desktop mode is not what grants the wallet.
+    private boolean shortcutMode;
+    // A Desk-opened site keeps the mobile UA for Turnstile, but still gets the
+    // wallet bridge and wallet RPC/deep-link permission. Kept separate from the
+    // desktop flag so the UA/viewport switch cannot silently disable the wallet.
+    // The grant is bound to the launch origin; a second window opened by the
+    // page must not inherit the wallet provider for a different origin.
+    private boolean walletGranted;
+    // The launch origin and its bare/www counterpart. A server-side redirect
+    // between apex and www keeps the wallet bridge; arbitrary cross-site
+    // redirects do not.
+    private final Set<String> walletGrantOrigins = new HashSet<>();
+    // One-shot permission to float a shortcut window without persisting the
+    // user's global floating setting or a per-origin approval.
+    private boolean shortcutFloatingGrant;
     private WindowManager floatingManager;
     private LinearLayout capsuleTray;
     private WindowManager.LayoutParams capsuleTrayParams;
@@ -133,6 +251,26 @@ public class SiteActivity extends Activity {
 
     private WebView walletWeb;
     private boolean walletPageReady;
+    private boolean walletLoadFailed;
+    private final Runnable walletLoadTimeout = this::failWalletLoad;
+
+    private void failWalletLoad() {
+        if (walletPageReady || walletLoadFailed) return;
+        walletLoadFailed = true;
+        mainHandler.removeCallbacks(walletLoadTimeout);
+        // Only fail requests that have not been handed to the wallet.
+        while (!walletQueue.isEmpty()) {
+            PendingWallet pending = walletPending.remove(walletQueue.remove().optString("id"));
+            if (pending != null) sendSiteError(pending, -32603, "钱包初始化失败，请重试");
+        }
+        membershipRequested = false;
+        if (!hasOtherInteractiveWalletWork()) {
+            interactivePending = false;
+            floatingKeepForRequest = false;
+            floatingConnectInProgress = false;
+            hideWallet();
+        }
+    }
     private long lastGestureAt;
     private boolean interactivePending;
     private final ArrayDeque<JSONObject> walletQueue = new ArrayDeque<>();
@@ -165,6 +303,9 @@ public class SiteActivity extends Activity {
     private String cachedChainHint = "56";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static final int MAX_PENDING_WALLET = 20;
+    // Read-only calls must not consume the slots reserved for interactive
+    // requests. They have their own ceiling and their own 180s cleanup.
+    private static final int MAX_PENDING_PASSIVE = 60;
     private static final int MAX_AUTH_QUEUE = 8;
     private static final int MAX_WALLET_QUEUE = 20;
     private int walletSeq;
@@ -193,10 +334,11 @@ public class SiteActivity extends Activity {
     }
 
     public static void notifyMembershipChanged() {
-        try {
-            SiteActivity a = currentRef == null ? null : currentRef.get();
-            if (a != null) a.runOnUiThread(a::checkMembershipExpiry);
-        } catch (Throwable ignored) {}
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            a.runOnUiThread(a::checkMembershipExpiry);
+        }
     }
 
     private void checkMembershipExpiry() {
@@ -237,16 +379,46 @@ public class SiteActivity extends Activity {
         saveNativeApproved();
         startUrl = getIntent().getStringExtra("url");
         startChain = normalizeChain(getIntent().getStringExtra("chain"));
+        String requestedNamespace = getIntent() == null
+                ? null : getIntent().getStringExtra("wallet_namespace");
+        walletNamespace = requestedNamespace == null || requestedNamespace.isEmpty()
+                ? "desk" : requestedNamespace;
+        registerWalletNamespace(this, walletNamespace);
+        walletHost = walletHostFor(walletNamespace);
+        walletOrigin = "https://" + walletHost;
+        walletUrl = walletOrigin + "/assets/wallet/android-wallet.html?v=cloud3";
+        shortcutMode = getIntent() != null
+                && getIntent().getBooleanExtra("shortcut_floating", false);
+        shortcutFloatingPending = shortcutMode;
         cachedChainHint = startChain;
         Uri u = startUrl == null ? null : Uri.parse(startUrl);
         if (u == null || u.getHost() == null || (!"http".equals(u.getScheme()) && !"https".equals(u.getScheme()))) {
             finish();
             return;
         }
-        boolean startDesktop = getIntent() == null || getIntent().getBooleanExtra("desktop", true);
+        if (isWalletVirtualHost(u.getHost())) {
+            finish();
+            return;
+        }
+        // Official Desk hosts must run only in the hash-verified main container.
+        if (PinSites.isOfficialHost(startUrl)) {
+            Toast.makeText(this, "官方主站请在 DeWEB 主容器打开", Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        // Default to the mobile UA everywhere. The desktop UA is not accepted
+        // by Cloudflare Turnstile inside this Android WebView; pinned shortcuts
+        // and Desk sub-sites both need the mobile fingerprint.
+        boolean startDesktop = getIntent() != null && getIntent().getBooleanExtra("desktop", false);
+        walletGranted = getIntent() != null && getIntent().getBooleanExtra("wallet_granted", false);
+        walletGrantOrigins.clear();
+        if (walletGranted) walletGrantOrigins.addAll(walletOriginsFor(startUrl));
+        if (walletGranted && walletGrantOrigins.isEmpty()) walletGranted = false;
         try {
-            desktopModes.put(u.getHost(), startDesktop);
-            desktopPrefs.edit().putString(DESKTOP_MAP, desktopModes.toString()).apply();
+            // Shortcut windows render mobile for Turnstile, but must not
+            // overwrite the user's saved per-host desktop preference.
+            if (shortcutMode) desktopModes.put(u.getHost(), false);
+            else setSavedDesktopMode(u.getHost(), startDesktop);
         } catch (Throwable ignored) {}
 
         rootFrame = new FrameLayout(this);
@@ -287,11 +459,12 @@ public class SiteActivity extends Activity {
         add.setOnClickListener(v -> addCurrentToDesktop());
         bar.addView(add);
 
+        // Product decision: the split-screen button and the desktop/mobile
+        // toggle are intentionally NOT shown in the top bar. Do not add them
+        // back based on an audit finding; the user explicitly rejected them.
         splitButton = navButton("▥", "新建第二个窗口");
         splitButton.setTextSize(18f);
         splitButton.setOnClickListener(v -> toggleSecondWindow());
-
-
 
 
         Button settingsNav = navButton("⚙", "设置");
@@ -352,6 +525,7 @@ public class SiteActivity extends Activity {
         });
 
         setContentView(rootFrame);
+        GlassUi.hideOtherOverlays(getWindow());
         buildLockOverlay();
         if (appLockRequested()) {
             lockOverlay.setVisibility(View.VISIBLE);
@@ -375,7 +549,17 @@ public class SiteActivity extends Activity {
         siteCanvas.post(() -> {
             if (isFinishing() || isDestroyed() || window1 != null) return;
             if (restoreState != null && !restoreState.isEmpty()) {
-                if (restoreWindowState(restoreState)) return;
+                if (restoreWindowState(restoreState)) {
+                    // A shortcut launch that was recreated here still owes the
+                    // user its floating window; consume the one-shot flag.
+                    if (shortcutFloatingPending) {
+                        shortcutFloatingPending = false;
+                        if (window1 != null) {
+                            siteCanvas.postDelayed(() -> startShortcutFloating(window1), 450);
+                        }
+                    }
+                    return;
+                }
             }
             try {
                 window1 = createWindow(startUrl, true, startChain);
@@ -385,6 +569,9 @@ public class SiteActivity extends Activity {
                     setActive(window1);
                     applySplitLayout();
                     ensureWallet();
+                    if (shortcutFloatingPending) {
+                        siteCanvas.postDelayed(() -> startShortcutFloating(window1), 450);
+                    }
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "create first window failed", t);
@@ -505,6 +692,11 @@ public class SiteActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         bg.setWebChromeClient(fileChooser.chromeClient());
         try {
+            // This background page has no pin capability: the native listener
+            // only handles deweb_open_site. Tell the Web Desk explicitly so it
+            // hides the pin item instead of posting into a dead channel.
+            WebViewCompat.addDocumentStartJavaScript(bg,
+                    "(function(){window.__dewebPinSupported=false;})()", BG_ORIGINS);
             WebViewCompat.addDocumentStartJavaScript(bg, readAsset("page-fix.js"), BG_ORIGINS);
             WebViewCompat.addDocumentStartJavaScript(bg, readAsset("background-bridge.js"), BG_ORIGINS);
             WebViewCompat.addWebMessageListener(
@@ -656,6 +848,12 @@ public class SiteActivity extends Activity {
 
     private void openFromBackground(String url, String chainHint) {
         try {
+            // The in-Activity Desk background is the verified official Desk.
+            // A card opened from it is a Desk site and must carry the wallet
+            // grant just like MainActivity.deweb_open_site does. Without this,
+            // only the first site (the launch URL) had a grant; every later
+            // card opened as a second window of this Activity had no provider.
+            grantWalletForDeskSite(url);
             if (window1 == null) {
                 window1 = createWindow(url, true, chainHint);
                 if (window1 != null) {
@@ -692,7 +890,8 @@ public class SiteActivity extends Activity {
                     .setMessage(msg)
                     .setPositiveButton("关闭", (d, w) -> finish())
                     .show();
-            try { GlassUi.hardenTree(crashDialog.getWindow().getDecorView()); } catch (Throwable ignored) {}
+            try { GlassUi.hardenTree(crashDialog.getWindow().getDecorView(), true); } catch (Throwable ignored) {}
+            GlassUi.hideOtherOverlays(crashDialog.getWindow());
             try { GlassUi.secureDialog(crashDialog, PrivacyPrefs.isEnabled(this) || isSiteLocked()); } catch (Throwable ignored) {}
         } catch (Throwable ignored) {
             finish();
@@ -709,6 +908,9 @@ public class SiteActivity extends Activity {
 
     private SiteWindow createWindow(String url, boolean primary, String chainHint, boolean forceConnect) {
         if (!isSafeSiteUrl(url)) return null;
+        // Official Desk hosts must only run inside the hash-verified main
+        // container; this covers second windows, background opens and restore.
+        if (PinSites.isOfficialHost(url)) return null;
         SiteWindow win = new SiteWindow();
         win.forceConnect = forceConnect;
         win.walletWindowId = "win-" + (++walletWindowSeq) + "-" + System.currentTimeMillis();
@@ -933,6 +1135,10 @@ public class SiteActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(8);
         box.addView(sub, subLp);
+        // Deliberately keeps navButton()'s partial-obscuring allowance: a live
+        // shortcut float flags the whole window as partially obscured, and an
+        // obscured tap can only launch the system credential prompt anyway, so
+        // it cannot complete an unlock by itself.
         Button unlock = navButton("解锁", "解锁窗口");
         unlock.setTextSize(13f);
         unlock.setLayoutParams(new LinearLayout.LayoutParams(dp(140), dp(44)));
@@ -968,6 +1174,9 @@ public class SiteActivity extends Activity {
         if (!sp.getBoolean("site_locked", false)) return false;
         if (deviceIsSecure()) return true;
         sp.edit().putBoolean("site_locked", false).apply();
+        // Mirror the desk-side auto-clear: notify so other windows/floats do
+        // not stay locked; deferred to avoid re-entering syncLockUi.
+        new android.os.Handler(getMainLooper()).post(SiteActivity::notifyLockChanged);
         Toast.makeText(this, "设备未设置锁屏密码，应用锁已自动解除", Toast.LENGTH_LONG).show();
         return false;
     }
@@ -998,6 +1207,7 @@ public class SiteActivity extends Activity {
         lockedWindow = win;
         getSharedPreferences("deweb_shell", MODE_PRIVATE).edit().putBoolean("site_locked", true).apply();
         applyLockUi();
+        notifyLockChanged();
         Toast.makeText(this, "已锁定；解锁需要系统锁屏验证", Toast.LENGTH_LONG).show();
     }
 
@@ -1005,12 +1215,10 @@ public class SiteActivity extends Activity {
         boolean walletVisible = walletWeb != null && walletWeb.getVisibility() == View.VISIBLE;
         boolean locked = isSiteLocked();
         boolean privacy = PrivacyPrefs.isEnabled(this);
-        // The wallet normally fills the whole activity, so allowing it to be
-        // screenshotted only exposes the wallet page. When it is mounted inside
-        // a floating window it covers just that float, and the activity behind
-        // must stay protected.
-        boolean walletCoversActivity = walletVisible && !walletAttachedToFloat;
-        boolean secure = locked || (privacy && !walletCoversActivity);
+        // PrivacyPrefs promises "lock and wallet always override it": the
+        // wallet page contains QR codes, balances, tx details and signature
+        // text, so it must stay protected like the rest of the site.
+        boolean secure = locked || privacy;
         if (secure) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
             if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false);
@@ -1018,12 +1226,10 @@ public class SiteActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
             if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(true);
         }
-        // Floating windows carry site content, not just the wallet. Opening the
-        // wallet must never make the other floats capturable.
+        // Floating windows carry site/wallet content and must stay protected
+        // under the same privacy contract; there is no wallet-float exemption.
         boolean floatingSecure = locked || privacy;
-        FloatingSession walletHost = (walletVisible && walletAttachedToFloat
-                && walletFloatHost != null && !walletFloatHost.minimized) ? walletFloatHost : null;
-        updateFloatingScreenshot(floatingSecure, walletHost);
+        updateFloatingScreenshot(floatingSecure, null);
         recordScreenshotState(secure, walletVisible);
     }
 
@@ -1071,6 +1277,17 @@ public class SiteActivity extends Activity {
             if (a == null) { liveRefs.remove(ref); continue; }
             a.runOnUiThread(a::applyScreenshotProtection);
         }
+        MainActivity.onExternalLockOrPrivacyChanged();
+    }
+
+    /** Propagate the global app-lock state to every live site task/float. */
+    public static void notifyLockChanged() {
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            a.runOnUiThread(a::syncLockUi);
+        }
+        MainActivity.onExternalLockOrPrivacyChanged();
     }
 
     private void updateFloatingScreenshot(boolean secure, FloatingSession walletExempt) {
@@ -1118,11 +1335,17 @@ public class SiteActivity extends Activity {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
             if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(true);
             restoreFloatingAfterLock();
+            applyScreenshotProtection();
         }
     }
 
     private void cancelForLock() {
         walletCanceledAt = System.currentTimeMillis();
+        // Reply before clearing: otherwise every dApp waits for its JS
+        // timeout while the wallet page may still confirm.
+        for (PendingWallet pending : walletPending.values()) {
+            sendSiteError(pending, 4001, "Window locked");
+        }
         walletPending.clear();
         walletQueue.clear();
         authQueue.clear();
@@ -1134,7 +1357,9 @@ public class SiteActivity extends Activity {
         floatingApproved.clear();
         hideWallet();
         if (walletWeb != null) {
+            walletPageReady = false;
             try { walletWeb.stopLoading(); } catch (Throwable ignored) {}
+            try { loadWalletPage(); } catch (Throwable ignored) {}
         }
         if (siteAuthDialog != null) {
             try { siteAuthDialog.dismiss(); } catch (Throwable ignored) {}
@@ -1208,6 +1433,26 @@ public class SiteActivity extends Activity {
         } catch (Throwable t) {
             Toast.makeText(this, "无法启动设备验证", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /**
+     * Shortcut mode: float the site immediately instead of showing the
+     * full-screen host. The pinned site was already user-approved, so the
+     * per-origin floating prompt is skipped; the system overlay permission is
+     * still enforced by requestFloatingWindow().
+     */
+    private void startShortcutFloating(SiteWindow win) {
+        if (win == null || win.web == null || isFinishing() || isDestroyed()) return;
+        // The app lock must win: never reveal an authenticated site as an
+        // always-on-top overlay before the device-credential unlock.
+        if (isSiteLocked() || appLockRequested()) {
+            shortcutFloatingPending = false;
+            return;
+        }
+        shortcutFloatingGrant = true;
+        shortcutFloatingPending = true;
+        setActive(win);
+        requestFloatingWindow();
     }
 
     private void confirmFloating(SiteWindow win) {
@@ -1315,7 +1560,7 @@ public class SiteActivity extends Activity {
         actionsLp.topMargin = dp(16);
         panel.addView(actions, actionsLp);
 
-        GlassUi.hardenTree(panel);
+        GlassUi.hardenTree(panel, true);
         dialog.setContentView(panel);
         Window window = dialog.getWindow();
         if (window != null) {
@@ -1331,11 +1576,12 @@ public class SiteActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
         });
         dialog.show();
+        GlassUi.hideOtherOverlays(dialog.getWindow());
         GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || isSiteLocked());
     }
 
     private void requestFloatingWindow() {
-        if (!isFloatingEnabled(this)) {
+        if (!shortcutFloatingGrant && !isFloatingEnabled(this)) {
             Toast.makeText(this, "请先在设置中启用悬浮窗", Toast.LENGTH_SHORT).show();
             showSiteSettings();
             return;
@@ -1360,6 +1606,18 @@ public class SiteActivity extends Activity {
     private FloatingSession findFloating(SiteWindow win) {
         for (FloatingSession f : floatingSessions) if (f.window == win) return f;
         return null;
+    }
+
+    /** Process-wide float count: one limit across Desk and shortcut tasks. */
+    private static int totalFloatingCount() {
+        int total = 0;
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            if (a.isFinishing() || a.isDestroyed()) continue;
+            total += a.floatingSessions.size();
+        }
+        return total;
     }
 
     private boolean hasFloating() {
@@ -1418,6 +1676,10 @@ public class SiteActivity extends Activity {
     }
 
     private boolean ensureFloatingBackdrop() {
+        // A shortcut float lives while its host activity is in the background.
+        // A full-screen touchable overlay would then swallow every tap meant
+        // for the Desk or any other app underneath.
+        if (shortcutMode) return false;
         if (floatingManager == null) return false;
         if (floatingBackdrop != null) return false;
         try {
@@ -1483,6 +1745,16 @@ public class SiteActivity extends Activity {
     }
 
     private void createFloatingWindow() {
+        // Consume the shortcut-only grant; it never persists.
+        shortcutFloatingGrant = false;
+        // Consume the shortcut float flag exactly once (even on early returns),
+        // so a later manual float cannot background the whole task.
+        final boolean fromShortcut = shortcutFloatingPending;
+        shortcutFloatingPending = false;
+        if (isSiteLocked() || appLockRequested()) {
+            shortcutFloatingPending = false;
+            return;
+        }
         SiteWindow win = null;
         for (SiteWindow w : allWindows()) {
             if (w.web != null && w.web == activeWebView) { win = w; break; }
@@ -1496,18 +1768,22 @@ public class SiteActivity extends Activity {
             expandFloating(existing);
             return;
         }
-        if (!MembershipManager.isPro(this)) {
-            if (!floatingSessions.isEmpty()) {
-                Toast.makeText(this, "Pro 会员可同时悬浮多个窗口", Toast.LENGTH_LONG).show();
-                return;
-            }
-        } else if (floatingSessions.size() >= 4) {
-            Toast.makeText(this, "Pro 最多 4 个悬浮窗", Toast.LENGTH_SHORT).show();
+        boolean pro = MembershipManager.isPro(this);
+        int limit = pro ? 4 : 2;
+        if (totalFloatingCount() >= limit) {
+            shortcutFloatingPending = false;
+            Toast.makeText(this,
+                    pro ? "Pro 最多同时悬浮 4 个窗口" : "非 Pro 最多同时悬浮 2 个窗口",
+                    Toast.LENGTH_LONG).show();
             return;
         }
+        TextView previousLabel = win.label;
+        FloatingSession[] rollback = new FloatingSession[1];
         try {
             FloatingSession f = new FloatingSession();
+            rollback[0] = f;
             f.window = win;
+            f.originalLabel = win.label;
             f.web = win.web;
             f.parent = (ViewGroup) f.web.getParent();
             f.webParams = f.web.getLayoutParams();
@@ -1586,15 +1862,20 @@ public class SiteActivity extends Activity {
             f.column.addView(content, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+            // A thin resize strip below the WebView, not an overlay on top of
+            // site content (the old bottom-right handle covered game controls).
+            FrameLayout resizeRow = new FrameLayout(this);
+            resizeRow.setBackgroundColor(0x22000000);
             f.resize = new TextView(this);
             f.resize.setText("◢");
-            f.resize.setTextSize(18f);
+            f.resize.setTextSize(16f);
             f.resize.setTextColor(0x99E6F2EA);
             f.resize.setGravity(Gravity.CENTER);
-            f.resize.setBackgroundColor(0x33000000);
-            FrameLayout.LayoutParams resizeLp = new FrameLayout.LayoutParams(dp(34), dp(34));
-            resizeLp.gravity = Gravity.BOTTOM | Gravity.END;
-            f.root.addView(f.resize, resizeLp);
+            FrameLayout.LayoutParams resizeLp = new FrameLayout.LayoutParams(
+                    dp(44), dp(20), Gravity.END | Gravity.CENTER_VERTICAL);
+            resizeRow.addView(f.resize, resizeLp);
+            f.column.addView(resizeRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(20)));
 
             f.capsule = new TextView(this);
             f.capsule.setText(siteUrlText(f.web.getUrl() == null ? startUrl : f.web.getUrl()));
@@ -1655,8 +1936,38 @@ public class SiteActivity extends Activity {
             expandFloating(f, false);
             Toast.makeText(this, "悬浮窗已开启；其他窗口已收进胶囊托盘", Toast.LENGTH_SHORT).show();
             applyScreenshotProtection();
+            if (fromShortcut) {
+                getWindow().getDecorView().postDelayed(() -> {
+                    try { moveTaskToBack(true); } catch (Throwable ignored) {}
+                }, 350);
+            }
         } catch (Throwable t) {
             android.util.Log.e("DeWEB", "floating create failed", t);
+            // Roll back a half-built float: quota slot, backdrop, and the
+            // WebView detached from its card must all be restored, and a
+            // pending shortcut float must not stay armed.
+            FloatingSession f = rollback[0];
+            if (f != null) {
+                floatingSessions.remove(f);
+                if (f.root != null && floatingManager != null) {
+                    try { floatingManager.removeView(f.root); } catch (Throwable ignored) {}
+                }
+                if (f.web != null) {
+                    try {
+                        ViewGroup parentNow = (ViewGroup) f.web.getParent();
+                        if (parentNow != null) parentNow.removeView(f.web);
+                    } catch (Throwable ignored) {}
+                    if (f.parent != null) {
+                        try { f.parent.addView(f.web, f.webParams); } catch (Throwable ignored) {}
+                    }
+                }
+                if (f.window != null && f.window.card != null) {
+                    try { f.window.card.setVisibility(View.VISIBLE); } catch (Throwable ignored) {}
+                    if (f.window.label != previousLabel) f.window.label = previousLabel;
+                }
+            }
+            shortcutFloatingPending = false;
+            updateFloatingBackdrop();
             Toast.makeText(this, "悬浮窗创建失败：" + t.getClass().getSimpleName(), Toast.LENGTH_LONG).show();
         }
     }
@@ -1954,6 +2265,7 @@ public class SiteActivity extends Activity {
 
     private void restoreFloating(FloatingSession f) {
         if (f == null) return;
+        if (f == walletFloatHost) detachWalletFromFloat();
         removeCapsuleChip(f);
         try {
             if (f.web != null && f.parent != null) {
@@ -1962,6 +2274,17 @@ public class SiteActivity extends Activity {
                 else f.parent.addView(f.web);
             }
             if (f.window != null && f.window.card != null) f.window.card.setVisibility(View.VISIBLE);
+            if (f.window != null && f.originalLabel != null) {
+                // The float may have navigated; its label URL is newer than
+                // the card's. Copy it back before restoring the reference.
+                try {
+                    if (f.window.label != null && f.window.label != f.originalLabel) {
+                        CharSequence t = f.window.label.getText();
+                        if (t != null && t.length() > 0) f.originalLabel.setText(t);
+                    }
+                } catch (Throwable ignored) {}
+                f.window.label = f.originalLabel;
+            }
         } catch (Throwable ignored) {}
         try {
             if (f.root != null && floatingManager != null) floatingManager.removeView(f.root);
@@ -2040,16 +2363,105 @@ public class SiteActivity extends Activity {
         return host != null && desktopModes != null && desktopModes.optBoolean(host, false);
     }
 
+    private static final Object DESKTOP_LOCK = new Object();
+
+    /**
+     * Read-modify-write the saved map. Each SiteActivity used to hold a
+     * snapshot from onCreate and write the whole map back, so opening two
+     * sites at once silently dropped the other host's desktop preference.
+     */
+    private void setSavedDesktopMode(String host, boolean desktop) {
+        if (host == null || host.isEmpty()) return;
+        synchronized (DESKTOP_LOCK) {
+            try {
+                JSONObject fresh = new JSONObject(desktopPrefs.getString(DESKTOP_MAP, "{}"));
+                fresh.put(host, desktop);
+                desktopModes = fresh;
+                desktopPrefs.edit().putString(DESKTOP_MAP, fresh.toString()).commit();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean isThirdPartyCookieHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        try {
+            return getSharedPreferences("deweb_shell", MODE_PRIVATE)
+                    .getStringSet("third_party_cookie_hosts", new HashSet<>())
+                    .contains(host.toLowerCase(java.util.Locale.ROOT));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void setThirdPartyCookieHost(String host, boolean allowed) {
+        if (host == null || host.isEmpty()) return;
+        String key = host.toLowerCase(java.util.Locale.ROOT);
+        SharedPreferences sp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
+        Set<String> hosts = new HashSet<>(sp.getStringSet(
+                "third_party_cookie_hosts", new HashSet<>()));
+        if (allowed) hosts.add(key); else hosts.remove(key);
+        sp.edit().putStringSet("third_party_cookie_hosts", hosts).apply();
+        try {
+            CookieManager cookies = CookieManager.getInstance();
+            cookies.setAcceptCookie(true);
+            for (SiteWindow w : allWindows()) {
+                if (w == null || w.web == null) continue;
+                String h = hostOf(w.web.getUrl() == null ? startUrl : w.web.getUrl());
+                if (host.equalsIgnoreCase(h)) cookies.setAcceptThirdPartyCookies(w.web, allowed);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private String activeSiteHost() {
+        String url = null;
+        try { url = activeWebView == null ? null : activeWebView.getUrl(); } catch (Throwable ignored) {}
+        if (url == null || url.startsWith("about:")) url = startUrl;
+        return hostOf(url);
+    }
+
+    private void addThirdPartyCookieSwitch(LinearLayout panel, String host) {
+        if (host == null || host.isEmpty()) return;
+        Switch thirdParty = new Switch(this);
+        thirdParty.setText("允许第三方 Cookie（人机验证）");
+        thirdParty.setTextSize(13f);
+        thirdParty.setTextColor(0xFFEAF8F1);
+        thirdParty.setChecked(isThirdPartyCookieHost(host));
+        thirdParty.setOnCheckedChangeListener((buttonView, checked) -> {
+            setThirdPartyCookieHost(host, checked);
+            Toast.makeText(this,
+                    checked ? "已允许第三方 Cookie；请重新加载页面" : "已关闭第三方 Cookie",
+                    Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(8);
+        panel.addView(thirdParty, lp);
+    }
+
     private void updateDeskButton(String host) {
         if (deskButton == null) return;
         deskButton.setText(isDesktopHost(host) ? "手机" : "桌面");
+    }
+
+    /**
+     * WebView's default UA carries "; wv" and "Version/4.0", which Cloudflare
+     * Turnstile and similar bot checks treat as an embedded browser. Keep the
+     * real engine version but present a normal Android Chrome UA.
+     */
+    private String cleanMobileUa() {
+        String ua = defaultUa;
+        if (ua == null) return null;
+        return ua.replace("; wv)", ")")
+                .replace("; wv;", ";")
+                .replace(" Version/4.0", "")
+                .replace("Version/4.0 ", "");
     }
 
     private void applySiteMode(WebView wv, String host) {
         if (wv == null) return;
         boolean desktop = isDesktopHost(host);
         WebSettings s = wv.getSettings();
-        s.setUserAgentString(desktop ? DESKTOP_UA : defaultUa);
+        s.setUserAgentString(desktop ? DESKTOP_UA : cleanMobileUa());
         s.setUseWideViewPort(desktop);
         s.setLoadWithOverviewMode(true);
         s.setSupportZoom(true);
@@ -2069,10 +2481,7 @@ public class SiteActivity extends Activity {
         String host = hostOf(url);
         if (host.isEmpty()) return;
         boolean next = !isDesktopHost(host);
-        try {
-            desktopModes.put(host, next);
-            desktopPrefs.edit().putString(DESKTOP_MAP, desktopModes.toString()).apply();
-        } catch (Throwable ignored) {}
+        setSavedDesktopMode(host, next);
         applySiteMode(win.web, host);
         win.web.reload();
         updateDeskButton(host);
@@ -2095,6 +2504,13 @@ public class SiteActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setMediaPlaybackRequiresUserGesture(true);
         if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
+        try {
+            // Third-party cookies are opt-in per site (Cloudflare Turnstile
+            // needs them; everything else keeps WebView's default block).
+            CookieManager cookies = CookieManager.getInstance();
+            cookies.setAcceptCookie(true);
+            cookies.setAcceptThirdPartyCookies(wv, isThirdPartyCookieHost(hostOf(url)));
+        } catch (Throwable ignored) {}
         applySiteMode(wv, hostOf(url));
 
         wv.setWebChromeClient(fileChooser.chromeClient());
@@ -2105,29 +2521,110 @@ public class SiteActivity extends Activity {
             }
 
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                // shouldOverrideUrlLoading is not called for POST navigations
+                // or in-place 3xx redirects, and iframes bypass top-level
+                // navigation entirely. Block the official host as any frame
+                // document: a live copy would run at the same origin as the
+                // verified main container and share its app-wide storage.
+                try {
+                    if (request != null && isFrameDocument(request)
+                            && PinSites.isOfficialHost(request.getUrl().toString())) {
+                        return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden",
+                                new HashMap<String, String>(),
+                                new java.io.ByteArrayInputStream(new byte[0]));
+                    }
+                } catch (Throwable ignored) {}
+                return null;
+            }
+
+            private boolean isFrameDocument(WebResourceRequest request) {
+                if (request.isForMainFrame()) return true;
+                String dest = headerIgnoreCase(request, "Sec-Fetch-Dest");
+                if ("iframe".equalsIgnoreCase(dest) || "frame".equalsIgnoreCase(dest)) return true;
+                // Older WebViews omit Sec-Fetch-Dest for intercepted requests.
+                // A missing destination plus an HTML Accept is a frame document;
+                // images/scripts/styles do not ask for text/html.
+                if (dest != null) return false;
+                String accept = headerIgnoreCase(request, "Accept");
+                return accept != null
+                        && accept.toLowerCase(java.util.Locale.ROOT).contains("text/html");
+            }
+
+            private String headerIgnoreCase(WebResourceRequest request, String name) {
+                try {
+                    Map<String, String> headers = request.getRequestHeaders();
+                    String direct = headers.get(name);
+                    if (direct != null) return direct;
+                    for (Map.Entry<String, String> entry : headers.entrySet()) {
+                        if (name.equalsIgnoreCase(entry.getKey())) return entry.getValue();
+                    }
+                } catch (Throwable ignored) {}
+                return null;
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if ("appassets.androidplatform.net".equalsIgnoreCase(uri.getHost())) return true;
+                if ("appassets.androidplatform.net".equalsIgnoreCase(uri.getHost())
+                        || (walletHost != null && walletHost.equalsIgnoreCase(uri.getHost()))) return true;
                 String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
                 if (scheme.equals("http") || scheme.equals("https")) {
+                    if (PinSites.isOfficialHost(uri.toString())) {
+                        Toast.makeText(SiteActivity.this, "官方主站请在 DeWEB 主容器打开", Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
+                    if (isWalletVirtualHost(uri.getHost())) return true;
                     if (win.label != null) win.label.setText(siteUrlText(uri.toString()));
                     if (activeWebView == view) status.setText("DeWEB site · " + siteUrlText(uri.toString()));
                     return false;
                 }
                 if (isWalletScheme(scheme)) {
-                    if (!isDesktopHost(hostOf(view.getUrl() == null ? startUrl : view.getUrl()))) {
+                    String currentUrl = view.getUrl() == null ? startUrl : view.getUrl();
+                    String currentOrigin = siteOrigin(currentUrl);
+                    boolean grantedHere = shortcutMode
+                            || (walletGranted && currentOrigin != null
+                                && walletGrantOrigins.contains(currentOrigin))
+                            || isDesktopHost(hostOf(currentUrl));
+                    if (!grantedHere) {
                         Toast.makeText(SiteActivity.this, "非桌面站点禁止连接钱包", Toast.LENGTH_SHORT).show();
                         return true;
                     }
-                    if (!hasRecentGesture()) return true;
+                    if (!hasRecentGesture(win)) {
+                        Toast.makeText(SiteActivity.this,
+                                "请先在当前站点页面点击连接钱包", Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
                 }
-                IntentGuard.open(SiteActivity.this, uri);
+                if (!IntentGuard.open(SiteActivity.this, uri)) {
+                    Toast.makeText(SiteActivity.this,
+                            "未找到可打开该钱包链接的应用", Toast.LENGTH_SHORT).show();
+                }
                 return true;
             }
 
             @Override
             public void onPageStarted(WebView view, String startedUrl, Bitmap favicon) {
+                // A new document replaces the page that owns any in-flight
+                // wallet request. Do this before the URL/label update so a
+                // redirect cannot leave a request waiting on a dead document.
                 if (startedUrl != null && !startedUrl.startsWith("about:")) {
+                    // A new document must not inherit a click on the old page.
+                    win.lastGestureAt = 0;
+                    cancelPendingForWindow(win, 4001, "站点已跳转，请求已取消");
+                }
+                if (startedUrl != null && PinSites.isOfficialHost(startedUrl)) {
+                    view.stopLoading();
+                    try { view.loadUrl("about:blank"); } catch (Throwable ignored) {}
+                    Toast.makeText(SiteActivity.this,
+                            "官方主站请在 DeWEB 主容器打开", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (startedUrl != null && !startedUrl.startsWith("about:")) {
+                    try {
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(
+                                view, isThirdPartyCookieHost(hostOf(startedUrl)));
+                    } catch (Throwable ignored) {}
                     if (win.label != null) win.label.setText(siteUrlText(startedUrl));
                     if (activeWebView == view) status.setText("DeWEB site · " + siteUrlText(startedUrl));
                 }
@@ -2143,12 +2640,24 @@ public class SiteActivity extends Activity {
                     }
                 }
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                cancelPendingForWindow(win, -32603, "站点页面进程已退出");
+                Log.e(TAG, "site render process gone");
+                runOnUiThread(() -> closeWindow(win));
+                // Returning true prevents the framework from killing the app
+                // because this WebView is unrecoverable.
+                return true;
+            }
         });
 
         wv.setOnTouchListener((view, event) -> {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 lastGestureAt = System.currentTimeMillis();
-                if (interactivePending && hasRecentGesture() && lastGestureAt > walletCanceledAt) showWallet();
+                win.lastGestureAt = lastGestureAt;
+                if (hasInteractivePendingForWindow(win) && hasRecentGesture(win)
+                        && gestureAt(win) > walletCanceledAt) showWallet();
             }
             return false;
         });
@@ -2161,14 +2670,26 @@ public class SiteActivity extends Activity {
         }
         // Both modes inject the provider into any HTTPS origin. Strict mode
         // differs by requiring a per-origin approval in the wallet page; it no
-        // longer relies on a hard-coded site whitelist.
-        if (!isDesktopHost(hostOf(url))) {
+        // longer relies on a hard-coded site whitelist. Desk-opened sites carry
+        // walletGranted independently of the UA/desktop preference, but only
+        // for the exact origin the Desk opened.
+        Set<String> urlOrigins = walletOriginsFor(url);
+        boolean grantedHere = shortcutMode
+                || (walletGranted && sharesGrantOrigin(urlOrigins))
+                || isDesktopHost(hostOf(url));
+        if (!grantedHere) {
             wv.loadUrl(url);
             return;
         }
-        Set<String> origins = new HashSet<>();
+        Log.d(TAG, "wallet bridge attach host=" + hostOf(url)
+                + " walletGranted=" + grantedHere
+                + " origins=" + walletGrantOrigins + "/" + urlOrigins
+                + " desktop=" + isDesktopHost(hostOf(url))
+                + " shortcut=" + shortcutMode);
+        Set<String> origins = new HashSet<>(urlOrigins);
         String onlyOrigin = siteOrigin(url);
         if (onlyOrigin != null) origins.add(onlyOrigin);
+        if (walletGranted) origins.addAll(walletGrantOrigins);
         if (origins.isEmpty()) {
             wv.loadUrl(url);
             return;
@@ -2183,6 +2704,7 @@ public class SiteActivity extends Activity {
                     (view, message, sourceOrigin, isMainFrame, replyProxy) ->
                             onBridgeMessage(message, sourceOrigin, isMainFrame, replyProxy, win)
             );
+            win.walletBridgeOrigins.addAll(origins);
         } catch (Throwable t) {
             Log.w(TAG, "bridge attach failed with selected origins", t);
             if (true) {
@@ -2196,6 +2718,7 @@ public class SiteActivity extends Activity {
                             (view, message, sourceOrigin, isMainFrame, replyProxy) ->
                                     onBridgeMessage(message, sourceOrigin, isMainFrame, replyProxy, win)
                     );
+                    win.walletBridgeOrigins.addAll(origins);
                 } catch (Throwable t2) {
                     Log.e(TAG, "strict fallback failed", t2);
                 }
@@ -2239,20 +2762,15 @@ public class SiteActivity extends Activity {
     private boolean focusExistingByHost(String url) {
         try {
             String host = hostOf(url);
+            String targetOrigin = siteOrigin(url);
             if (host.isEmpty()) return false;
             for (SiteWindow w : allWindows()) {
                 if (w == null || w.web == null) continue;
                 String h = hostOf(w.web.getUrl());
+                if (targetOrigin != null && !targetOrigin.equals(siteOrigin(w.web.getUrl())))
+                    continue;
                 if (host.equalsIgnoreCase(h)) {
-                    FloatingSession floating = findFloating(w);
-                    if (floating != null) {
-                        restoreFloating(floating);
-                    } else {
-                        if (w.chip != null) restoreWindow(w);
-                        if (w.card != null) w.card.setVisibility(View.VISIBLE);
-                    }
-                    setActive(w);
-                    Toast.makeText(this, "该应用已打开，已切换回主站窗口", Toast.LENGTH_SHORT).show();
+                    focusWindow(w);
                     return true;
                 }
             }
@@ -2260,12 +2778,58 @@ public class SiteActivity extends Activity {
         return false;
     }
 
+    private void focusWindow(SiteWindow w) {
+        if (w == null || w.web == null) return;
+        FloatingSession floating = findFloating(w);
+        if (floating != null) {
+            restoreFloating(floating);
+        } else {
+            if (w.chip != null) restoreWindow(w);
+            if (w.card != null) w.card.setVisibility(View.VISIBLE);
+        }
+        setActive(w);
+        Toast.makeText(this, "该应用已打开，已切换回主站窗口", Toast.LENGTH_SHORT).show();
+    }
+
+    private SiteWindow findWalletBridgeWindow(String url) {
+        String targetOrigin = siteOrigin(url);
+        if (targetOrigin == null) return null;
+        for (SiteWindow w : allWindows()) {
+            if (w == null || w.web == null) continue;
+            if (!targetOrigin.equals(siteOrigin(w.web.getUrl()))) continue;
+            if (w.walletBridgeOrigins.contains(targetOrigin)) return w;
+        }
+        return null;
+    }
+
+    private boolean focusWalletBridgeWindow(String url) {
+        SiteWindow w = findWalletBridgeWindow(url);
+        if (w == null) return false;
+        runOnUiThread(() -> focusWindow(w));
+        return true;
+    }
+
     public static boolean focusExistingSite(String url) {
-        SiteActivity activity = currentRef == null ? null : currentRef.get();
-        if (activity == null) return false;
-        boolean found = activity.hasOpenHost(url);
-        if (found) activity.runOnUiThread(() -> activity.focusExistingByHost(url));
-        return found;
+        // currentRef is a single slot that shortcut windows overwrite; scan the
+        // live list so a background shortcut window cannot hide an existing
+        // regular window from a Desk click.
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity activity = ref == null ? null : ref.get();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) continue;
+            // A background ShortcutSiteActivity (pinned or external) must never
+            // answer a Desk click: restoring that float would hide it in a task
+            // the user cannot see.
+            if (activity.shortcutMode || activity instanceof ShortcutSiteActivity) continue;
+            if (activity.focusWalletBridgeWindow(url)) return true;
+        }
+        return false;
+    }
+
+    private void grantWalletForDeskSite(String url) {
+        Set<String> origins = walletOriginsFor(url);
+        if (origins.isEmpty()) return;
+        walletGranted = true;
+        walletGrantOrigins.addAll(origins);
     }
 
     private boolean hasOpenHost(String url) {
@@ -2273,6 +2837,17 @@ public class SiteActivity extends Activity {
         if (host.isEmpty()) return false;
         for (SiteWindow w : allWindows()) {
             if (w != null && w.web != null && host.equalsIgnoreCase(hostOf(w.web.getUrl()))) return true;
+        }
+        return false;
+    }
+
+    private boolean hasWalletBridgeForHost(String url) {
+        String targetOrigin = siteOrigin(url);
+        if (targetOrigin == null) return false;
+        for (SiteWindow w : allWindows()) {
+            if (w == null || w.web == null) continue;
+            if (!targetOrigin.equals(siteOrigin(w.web.getUrl()))) continue;
+            if (w.walletBridgeOrigins.contains(targetOrigin)) return true;
         }
         return false;
     }
@@ -2303,7 +2878,8 @@ public class SiteActivity extends Activity {
                     addSecondWindow(uri.toString(), activeChainHint());
                 })
                 .show();
-        try { GlassUi.hardenTree(urlDialog.getWindow().getDecorView()); } catch (Throwable ignored) {}
+        try { GlassUi.hardenTree(urlDialog.getWindow().getDecorView(), true); } catch (Throwable ignored) {}
+        GlassUi.hideOtherOverlays(urlDialog.getWindow());
         try { GlassUi.secureDialog(urlDialog, PrivacyPrefs.isEnabled(this) || isSiteLocked()); } catch (Throwable ignored) {}
     }
 
@@ -2320,7 +2896,10 @@ public class SiteActivity extends Activity {
             Toast.makeText(this, "只支持 http/https 地址", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (focusExistingByHost(url)) return;
+        // Reuse the exact window (same https origin + wallet bridge) or create
+        // a fresh granted window. Do not check and focus in two separate
+        // passes: another same-origin window may match the first pass only.
+        if (focusWalletBridgeWindow(url)) return;
         int count = windowCount();
         int max = maxWindows();
         if (count >= max) {
@@ -2335,7 +2914,10 @@ public class SiteActivity extends Activity {
             Toast.makeText(this, "窗口创建失败", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (created == null) return;
+        if (created == null) {
+            Toast.makeText(this, "官方主站请在 DeWEB 主容器打开", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (window1 == null) {
             window1 = created;
             webView = created.web;
@@ -2567,6 +3149,9 @@ public class SiteActivity extends Activity {
     }
 
     private void destroyWindow(SiteWindow win) {
+        // The page that owns an interactive request is being destroyed; never
+        // leave its wallet pending/queue entry behind.
+        cancelPendingForWindow(win, 4001, "站点窗口已关闭");
         try {
             removeChip(win);
             if (win.card != null) siteCanvas.removeView(win.card);
@@ -2585,7 +3170,11 @@ public class SiteActivity extends Activity {
                 sendBridgeError(replyProxy, siteId, 4001, "窗口已锁定");
                 return;
             }
-            if (isWalletPolicyMethod(method) && !isDesktopHost(sourceOrigin.getHost())) {
+            String source = siteOrigin(sourceOrigin.toString());
+            boolean grantedOrigin = shortcutMode
+                    || (walletGranted && source != null && walletGrantOrigins.contains(source))
+                    || isDesktopHost(sourceOrigin.getHost());
+            if (isWalletPolicyMethod(method) && !grantedOrigin) {
                 sendBridgeError(replyProxy, siteId, 4100, "非桌面站点禁止连接钱包");
                 return;
             }
@@ -2604,6 +3193,10 @@ public class SiteActivity extends Activity {
                     sendBridgeError(replyProxy, siteId, -32602, "Invalid site URL");
                     return;
                 }
+                if (PinSites.isOfficialHost(target)) {
+                    sendBridgeError(replyProxy, siteId, -32602, "官方主站请在主容器打开");
+                    return;
+                }
                 final String chain = p == null ? activeChainHint() : normalizeChain(p.optString(1));
                 runOnUiThread(() -> {
                     if (target != null && !target.isEmpty()) addSecondWindow(target, chain);
@@ -2612,7 +3205,8 @@ public class SiteActivity extends Activity {
             }
             if ("deweb_user_gesture".equals(method)) {
                 // Native touch is authoritative; page JS must not be able to spoof a gesture.
-                if (interactivePending && hasRecentGesture() && lastGestureAt > walletCanceledAt) showWallet();
+                if (hasInteractivePendingForWindow(win) && hasRecentGesture(win)
+                        && gestureAt(win) > walletCanceledAt) showWallet();
                 return;
             }
 
@@ -2642,14 +3236,21 @@ public class SiteActivity extends Activity {
                 }
             }
             if (connectMethod && !isNativeApproved(originKey)) {
-                if (!hasRecentGesture()) {
+                if (!hasRecentGesture(win)) {
                     sendBridgeError(replyProxy, siteId, 4001, "请点击站点连接按钮后再试");
                     return;
                 }
                 askNativeSiteAuth(message, sourceOrigin, isMainFrame, replyProxy, win, originKey, siteId);
                 return;
             }
-            if (walletPending.size() >= MAX_PENDING_WALLET) {
+            boolean interactiveRequest = isInteractiveWalletMethod(method);
+            int pendingOfKind = 0;
+            for (PendingWallet pending : walletPending.values()) {
+                if (isInteractiveWalletMethod(pending.method) == interactiveRequest) pendingOfKind++;
+            }
+            int pendingLimit = interactiveRequest ? MAX_PENDING_WALLET : MAX_PENDING_PASSIVE;
+            if (pendingOfKind >= pendingLimit) {
+                if (!hasOtherInteractiveWalletWork()) floatingKeepForRequest = false;
                 sendBridgeError(replyProxy, siteId, 429, "钱包请求过多，请稍后再试");
                 return;
             }
@@ -2664,10 +3265,14 @@ public class SiteActivity extends Activity {
             walletReq.put("windowId", win == null ? "unknown" : win.walletWindowId);
             // Strict mode reuses the current OKX session; only an empty wallet
             // session (handled by wallet-service) starts a fresh connection.
-            walletReq.put("forceConnect", false);
+            walletReq.put("forceConnect", win != null && win.forceConnect);
             walletReq.put("strict", true);
             walletReq.put("siteApproved", isNativeApproved(originKey));
-            boolean nativeConfirmed = floatingNextNativeConfirmed || floatingApproved.remove(approvalKey);
+            // Consume the approval key unconditionally. With || the remove()
+            // was short-circuited when the one-shot flag was set, leaving the
+            // key behind for a later request with the same id.
+            boolean consumed = floatingApproved.remove(approvalKey);
+            boolean nativeConfirmed = floatingNextNativeConfirmed || consumed;
             floatingNextNativeConfirmed = false;
             walletReq.put("nativeConfirmed", nativeConfirmed);
 
@@ -2677,33 +3282,51 @@ public class SiteActivity extends Activity {
                 JSONObject first = sp == null ? null : sp.optJSONObject(0);
                 if (first != null) switchTo = normalizeChain(first.optString("chainId", ""));
             }
-            walletPending.put(walletId, new PendingWallet(siteId, method, replyProxy, win, switchTo));
-            ensureWallet();
+            walletPending.put(walletId, new PendingWallet(
+                    siteId, method, replyProxy, win, switchTo, nativeConfirmed));
+            try {
+                ensureWallet();
+            } catch (RuntimeException error) {
+                Log.e(TAG, "Wallet initialization failed", error);
+                walletLoadFailed = true;
+            }
+            if (walletWeb == null || walletLoadFailed) {
+                walletPending.remove(walletId);
+                sendBridgeError(replyProxy, siteId, -32603, "钱包服务不可用");
+                return;
+            }
             if (walletPageReady) {
                 dispatchWallet(walletReq);
-            } else if (walletQueue.size() >= MAX_WALLET_QUEUE) {
+            } else if (walletQueueCount(interactiveRequest)
+                    >= (interactiveRequest ? MAX_WALLET_QUEUE : MAX_PENDING_PASSIVE)) {
                 walletPending.remove(walletId);
+                if (!hasOtherInteractiveWalletWork()) floatingKeepForRequest = false;
                 sendBridgeError(replyProxy, siteId, 429, "钱包请求队列已满");
                 return;
             } else {
                 walletQueue.add(walletReq);
             }
-            if (isInteractiveWalletMethod(method)) {
+            // dispatchWallet can fail synchronously and clear the pending
+            // request before returning; do not re-arm interactivePending for
+            // a request that no longer exists.
+            if (isInteractiveWalletMethod(method) && walletPending.containsKey(walletId)) {
                 interactivePending = true;
-                if (!nativeConfirmed && hasRecentGesture() && lastGestureAt > walletCanceledAt) showWallet();
+                // A native-confirmed floating request skips the wallet page
+                // only when the page already has an account session. Without
+                // one, ensureUi() must show the QR modal, so keep the wallet
+                // visible instead of opening it inside a hidden WebView.
+                if ((!nativeConfirmed || cachedAccounts == null || cachedAccounts.length() == 0)
+                        && hasRecentGesture(win) && gestureAt(win) > walletCanceledAt) showWallet();
             }
 
-            mainHandler.postDelayed(() -> {
-                PendingWallet expired = walletPending.remove(walletId);
-                if (expired != null) {
-                    interactivePending = false;
-                    floatingKeepForRequest = false;
-                    floatingConnectInProgress = false;
-                    detachWalletFromFloat();
-                    maybeRefloatAfterWallet(expired);
-                    sendSiteError(expired, -32603, "wallet request timed out");
-                }
-            }, 180000);
+            // Interactive requests are user-facing and must not be timed out
+            // by us; the user cancel/lock paths reply explicitly. Read-only
+            // requests keep the 180s cleanup.
+            if (!isInteractiveWalletMethod(method)) {
+                WalletTimeout timeout = new WalletTimeout(walletId);
+                walletTimeouts.add(timeout);
+                mainHandler.postDelayed(timeout, 180000);
+            }
         } catch (Exception e) {
             Log.e(TAG, "bridge failed", e);
         }
@@ -2842,7 +3465,13 @@ public class SiteActivity extends Activity {
             sendBridgeError(reply, siteId, -32603, "floating window closed");
             return;
         }
-        if (f.authOverlay != null) return;
+        if (f.authOverlay != null) {
+            // Never drop a second interactive request silently: its bridge
+            // promise would hang until the JS timeout.
+            Log.w(TAG, "floating wallet auth busy; rejecting request");
+            sendBridgeError(reply, siteId, 4100, "该站点的授权请求已在进行中");
+            return;
+        }
         String origin = sourceOrigin == null ? "unknown" : sourceOrigin.toString();
         FrameLayout auth = new FrameLayout(this);
         auth.setBackgroundColor(0xF207100B);
@@ -2917,7 +3546,18 @@ public class SiteActivity extends Activity {
             floatingApproved.add(approvalKey);
             floatingNextNativeConfirmed = true;
             floatingKeepForRequest = true;
-            onBridgeMessage(message, sourceOrigin, isMainFrame, reply, win);
+            try {
+                onBridgeMessage(message, sourceOrigin, isMainFrame, reply, win);
+            } finally {
+                // If the recursive dispatch bailed out before consuming the
+                // one-shot flag, do not leak it (or the key or the keep flag)
+                // into a later request, possibly from another origin.
+                if (floatingNextNativeConfirmed) {
+                    floatingNextNativeConfirmed = false;
+                    floatingApproved.remove(approvalKey);
+                    if (!hasOtherInteractiveWalletWork()) floatingKeepForRequest = false;
+                }
+            }
         });
         LinearLayout.LayoutParams allowLp = new LinearLayout.LayoutParams(dp(126), dp(36));
         allowLp.leftMargin = dp(6);
@@ -2931,6 +3571,10 @@ public class SiteActivity extends Activity {
         panelLp.setMargins(dp(6), dp(42), dp(6), dp(6));
         auth.addView(panel, panelLp);
         f.authOverlay = auth;
+        // Only the approve button must reject partially obscured taps. The
+        // deny button stays usable when one of our own overlays (capsule tray)
+        // covers part of the float, otherwise the prompt becomes a dead end.
+        GlassUi.hardenTree(allow, false);
         f.root.addView(auth, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         auth.bringToFront();
@@ -3040,6 +3684,8 @@ public class SiteActivity extends Activity {
             auth.addView(panel, panelLp);
 
             f.authOverlay = auth;
+            // Approve is strict; deny must always work.
+            GlassUi.hardenTree(allow, false);
             f.root.addView(auth, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             auth.bringToFront();
@@ -3114,6 +3760,7 @@ public class SiteActivity extends Activity {
                     if (p != null && p != rootFrame) p.removeView(walletCancel);
                 }
             } catch (Throwable ignored) {}
+            applyScreenshotProtection();
         });
     }
 
@@ -3338,6 +3985,7 @@ public class SiteActivity extends Activity {
         });
         try {
             dialog.show();
+            GlassUi.hideOtherOverlays(dialog.getWindow());
             GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || isSiteLocked());
         } catch (Throwable t) {
             if (!settled[0]) {
@@ -3350,6 +3998,7 @@ public class SiteActivity extends Activity {
 
     private static class FloatingSession {
         SiteWindow window;
+        TextView originalLabel;
         WebView web;
         ViewGroup parent;
         ViewGroup.LayoutParams webParams;
@@ -3402,8 +4051,19 @@ public class SiteActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    private long gestureAt(SiteWindow win) {
+        // Never fall back to another window's click. A window that has not
+        // been clicked has no gesture of its own.
+        return win != null ? win.lastGestureAt : lastGestureAt;
+    }
+
     private boolean hasRecentGesture() {
-        return lastGestureAt > 0 && (System.currentTimeMillis() - lastGestureAt) < 30000;
+        return hasRecentGesture(null);
+    }
+
+    private boolean hasRecentGesture(SiteWindow win) {
+        long t = gestureAt(win);
+        return t > 0 && (System.currentTimeMillis() - t) < 30000;
     }
 
     private boolean isInteractiveWalletMethod(String method) {
@@ -3415,17 +4075,100 @@ public class SiteActivity extends Activity {
                 || "wallet_switchEthereumChain".equals(method);
     }
 
+    private boolean hasInteractivePendingForWindow(SiteWindow win) {
+        if (win == null) return false;
+        for (PendingWallet pending : walletPending.values()) {
+            if (pending.window == win && isInteractiveWalletMethod(pending.method)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasOtherInteractiveWalletWork() {
+        for (PendingWallet pending : walletPending.values()) {
+            if (isInteractiveWalletMethod(pending.method)) return true;
+        }
+        for (JSONObject queued : walletQueue) {
+            if (isInteractiveWalletMethod(queued.optString("method"))) return true;
+        }
+        return false;
+    }
+
+    private int walletQueueCount(boolean interactive) {
+        int count = 0;
+        for (JSONObject queued : walletQueue) {
+            if (isInteractiveWalletMethod(queued.optString("method")) == interactive) count++;
+        }
+        return count;
+    }
+
+    /** Interactive work that still needs the wallet page UI. */
+    private boolean hasOtherInteractiveWalletUi() {
+        for (PendingWallet pending : walletPending.values()) {
+            if (isInteractiveWalletMethod(pending.method) && !pending.nativeConfirmed) return true;
+        }
+        for (JSONObject queued : walletQueue) {
+            if (isInteractiveWalletMethod(queued.optString("method"))
+                    && !queued.optBoolean("nativeConfirmed", false)) return true;
+        }
+        return false;
+    }
+
+    private boolean isWalletVisible() {
+        if (walletWeb == null || walletWeb.getVisibility() != View.VISIBLE) return false;
+        if (!walletAttachedToFloat) return true;
+        FloatingSession host = walletFloatHost;
+        return host != null && !host.minimized
+                && floatingSessions.contains(host)
+                && host.root != null && host.root.getParent() != null;
+    }
+
     private void dispatchWallet(JSONObject req) {
         if (walletWeb == null) return;
+        String id = req.optString("id");
         try {
-            String b64 = Base64.encodeToString(req.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-            walletWeb.evaluateJavascript("window.__dewebWalletRequest(JSON.parse(atob('" + b64 + "')));", null);
-        } catch (Throwable ignored) {}
+            String json = JSONObject.quote(req.toString())
+                    .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+            // The page can finish loading while the wallet shim failed to
+            // initialise; do not leave the request pending forever in that case.
+            walletWeb.evaluateJavascript(
+                    "(function(){if(typeof window.__dewebWalletRequest!=='function')return false;"
+                            + "window.__dewebWalletRequest(JSON.parse(" + json + "));return true;})();",
+                    value -> {
+                        if ("true".equals(value)) return;
+                        failDispatchedWallet(walletPending.remove(id));
+                    });
+        } catch (Throwable error) {
+            failDispatchedWallet(walletPending.remove(id));
+        }
+    }
+
+    private void failDispatchedWallet(PendingWallet pending) {
+        if (pending == null) return;
+        sendSiteError(pending, -32603, "钱包服务未就绪");
+        if (isInteractiveWalletMethod(pending.method)
+                && !hasOtherInteractiveWalletWork()) {
+            interactivePending = false;
+            floatingKeepForRequest = false;
+            // A failed floating connect must release its one-shot host too;
+            // otherwise the next connect skips expandFloating() or reattaches
+            // the wallet to the stale floating window.
+            floatingConnectInProgress = false;
+            if (walletFloatHost != null) detachWalletFromFloat();
+            if (isWalletVisible()) hideWallet();
+        }
     }
 
     private void flushWalletQueue() {
         if (!walletPageReady || walletWeb == null) return;
-        while (!walletQueue.isEmpty()) dispatchWallet(walletQueue.poll());
+        while (!walletQueue.isEmpty()) {
+            JSONObject queued = walletQueue.poll();
+            if (isInteractiveWalletMethod(queued.optString("method"))
+                    && !queued.optBoolean("nativeConfirmed", false)) {
+                interactivePending = true;
+                if (!isWalletVisible()) showWallet();
+            }
+            dispatchWallet(queued);
+        }
     }
 
     private void sendSiteError(PendingWallet pending, int code, String message) {
@@ -3441,7 +4184,10 @@ public class SiteActivity extends Activity {
     }
 
     private void ensureWallet() {
-        if (walletWeb != null) return;
+        if (walletWeb != null) {
+            if (walletLoadFailed) loadWalletPage();
+            return;
+        }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
                 || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             return;
@@ -3467,21 +4213,47 @@ public class SiteActivity extends Activity {
         ws.setMediaPlaybackRequiresUserGesture(true);
         if (Build.VERSION.SDK_INT >= 26) ws.setSafeBrowsingEnabled(true);
 
-        Set<String> walletOrigins = new HashSet<>(Arrays.asList(WALLET_ORIGIN));
+        Set<String> walletOrigins = new HashSet<>(Arrays.asList(walletOrigin));
         WebViewCompat.addDocumentStartJavaScript(walletWeb, readAsset("wallet-shim.js"), walletOrigins);
         WebViewCompat.addWebMessageListener(
                 walletWeb,
                 "dewebWalletBridge",
                 walletOrigins,
-                (view, message, sourceOrigin, isMainFrame, replyProxy) -> onWalletMessage(message, sourceOrigin)
+                (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                    if (isMainFrame) onWalletMessage(message, sourceOrigin);
+                }
         );
         if (walletAssetLoader == null) {
             walletAssetLoader = new WebViewAssetLoader.Builder()
+                    .setDomain(walletHost)
                     .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
                     .build();
         }
         walletWeb.setWebChromeClient(fileChooser.chromeClient());
         walletWeb.setWebViewClient(new WebViewClient() {
+            private boolean mainFrameFailed;
+
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                mainFrameFailed = false;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame() && view == walletWeb && request.getUrl().toString().equals(view.getUrl())) {
+                    mainFrameFailed = true;
+                    failWalletLoad();
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                if (request.isForMainFrame() && view == walletWeb && request.getUrl().toString().equals(view.getUrl())) {
+                    mainFrameFailed = true;
+                    failWalletLoad();
+                }
+            }
+
 @Override
             public void onReceivedSslError(WebView view, android.webkit.SslErrorHandler handler, android.net.http.SslError error) {
                 handler.cancel();
@@ -3502,22 +4274,45 @@ public class SiteActivity extends Activity {
             }
 
             @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view != walletWeb) return false;
+                Log.e(TAG, "wallet render process gone");
+                failWalletProcessGone();
+                return true;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && isWalletUrl(Uri.parse(url))) {
+                if (view != walletWeb || mainFrameFailed || url == null || !url.equals(view.getUrl())) return;
+                Uri uri = Uri.parse(url);
+                if (!isWalletUrl(uri)) return;
+                view.evaluateJavascript("typeof window.__dewebWalletHandler === 'function'", ready -> {
+                    if (view != walletWeb || mainFrameFailed || walletLoadFailed || !url.equals(view.getUrl())) return;
+                    if (!"true".equals(ready)) { failWalletLoad(); return; }
+                    mainHandler.removeCallbacks(walletLoadTimeout);
+                    // Do not clear the namespace reset flag here: the wallet
+                    // page sends wallet_reset_done only after IndexedDB cleanup
+                    // has actually completed (or failed and must be retried).
                     walletPageReady = true;
                     clearPendingWalletRevocations(view);
                     flushWalletQueue();
                     if (membershipRequested) {
                         membershipRequested = false;
-                        walletWeb.evaluateJavascript("window.__dewebOpenMembership && window.__dewebOpenMembership()", null);
+                        view.evaluateJavascript("window.__dewebOpenMembership && window.__dewebOpenMembership()", null);
                     }
-                }
+                });
             }
         });
-        SharedPreferences wsp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
-        boolean reset = wsp.getBoolean("wallet_reset_pending", false);
-        if (reset) wsp.edit().remove("wallet_reset_pending").apply();
-        walletWeb.loadUrl(WALLET_URL + (reset ? "&reset=1" : ""));
+        loadWalletPage();
+    }
+
+    private void loadWalletPage() {
+        walletPageReady = false;
+        walletLoadFailed = false;
+        mainHandler.removeCallbacks(walletLoadTimeout);
+        mainHandler.postDelayed(walletLoadTimeout, 30000);
+        boolean reset = hasWalletReset(this, walletNamespace);
+        walletWeb.loadUrl(walletUrl + (reset ? "&reset=1" : ""));
     }
 
     private void openMembershipPanel() {
@@ -3628,6 +4423,10 @@ public class SiteActivity extends Activity {
         flp.topMargin = dp(8);
         panel.addView(floating, flp);
 
+        addThirdPartyCookieSwitch(panel, hostOf(
+                f.window != null && f.window.web != null && f.window.web.getUrl() != null
+                        ? f.window.web.getUrl() : startUrl));
+
         Button disconnect = new Button(this);
         disconnect.setText("断开所有钱包连接");
         disconnect.setTextSize(13f);
@@ -3666,7 +4465,7 @@ public class SiteActivity extends Activity {
         donelp.topMargin = dp(12);
         panel.addView(done, donelp);
 
-        GlassUi.hardenTree(panel);
+        GlassUi.hardenTree(panel, true);
         scroll.addView(panel);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
@@ -3713,6 +4512,8 @@ public class SiteActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         flp.topMargin = dp(14);
         panel.addView(floating, flp);
+
+        addThirdPartyCookieSwitch(panel, activeSiteHost());
 
         Switch privacy = new Switch(this);
         privacy.setText("禁止截屏和最近任务预览");
@@ -3826,9 +4627,10 @@ public class SiteActivity extends Activity {
 
         shade.addView(panel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        GlassUi.hardenTree(shade);
+        GlassUi.hardenTree(shade, true);
         dialog.setContentView(shade);
         dialog.show();
+        GlassUi.hideOtherOverlays(dialog.getWindow());
         GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || isSiteLocked());
         Window win = dialog.getWindow();
         if (win != null) {
@@ -3848,18 +4650,27 @@ public class SiteActivity extends Activity {
     }
 
     public static void hideFloatingForDialog() {
-        SiteActivity activity = currentRef == null ? null : currentRef.get();
-        if (activity != null) activity.runOnUiThread(activity::hideFloatingForLock);
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            a.runOnUiThread(a::hideFloatingForLock);
+        }
     }
 
     public static void restoreFloatingAfterDialog() {
-        SiteActivity activity = currentRef == null ? null : currentRef.get();
-        if (activity != null) activity.runOnUiThread(activity::restoreFloatingAfterLock);
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            a.runOnUiThread(a::restoreFloatingAfterLock);
+        }
     }
 
     public static void disableFloating() {
-        SiteActivity activity = currentRef == null ? null : currentRef.get();
-        if (activity != null) activity.runOnUiThread(activity::disableFloatingNow);
+        for (WeakReference<SiteActivity> ref : new ArrayList<>(liveRefs)) {
+            SiteActivity a = ref == null ? null : ref.get();
+            if (a == null) { liveRefs.remove(ref); continue; }
+            a.runOnUiThread(a::disableFloatingNow);
+        }
     }
 
     private void disableFloatingNow() {
@@ -3867,6 +4678,10 @@ public class SiteActivity extends Activity {
     }
 
     private void syncFloatingFeature() {
+        // A shortcut task owns its one-shot float even when the global floating
+        // switch is off; otherwise the onResume after the overlay-permission
+        // grant would tear the float down immediately.
+        if (shortcutMode) return;
         if (!isFloatingEnabled(this) && !floatingSessions.isEmpty()) disableFloatingNow();
     }
 
@@ -3908,6 +4723,75 @@ public class SiteActivity extends Activity {
         });
     }
 
+    private void cancelPendingForWindow(SiteWindow win, int code, String message) {
+        if (win == null) return;
+        boolean removed = false;
+        java.util.Iterator<Map.Entry<String, PendingWallet>> it =
+                walletPending.entrySet().iterator();
+        while (it.hasNext()) {
+            PendingWallet pending = it.next().getValue();
+            if (pending.window == win) {
+                it.remove();
+                sendSiteError(pending, code, message);
+                removed = true;
+            }
+        }
+        java.util.Iterator<JSONObject> queued = walletQueue.iterator();
+        while (queued.hasNext()) {
+            JSONObject req = queued.next();
+            String id = req.optString("id");
+            PendingWallet pending = walletPending.get(id);
+            if (pending != null && pending.window == win) {
+                queued.remove();
+                walletPending.remove(id);
+                sendSiteError(pending, code, message);
+                removed = true;
+            }
+        }
+        if (removed && !hasOtherInteractiveWalletWork()) {
+            interactivePending = false;
+            floatingKeepForRequest = false;
+            floatingConnectInProgress = false;
+            FloatingSession fs = findFloating(win);
+            if (fs != null && walletFloatHost == fs) detachWalletFromFloat();
+            if (isWalletVisible()) hideWallet();
+        }
+    }
+
+    private void failWalletProcessGone() {
+        walletPageReady = false;
+        walletLoadFailed = true;
+        mainHandler.removeCallbacks(walletLoadTimeout);
+        for (PendingWallet pending : new ArrayList<>(walletPending.values()))
+            sendSiteError(pending, -32603, "钱包页进程已退出");
+        walletPending.clear();
+        walletQueue.clear();
+        interactivePending = false;
+        floatingKeepForRequest = false;
+        floatingConnectInProgress = false;
+        floatingNextNativeConfirmed = false;
+        if (walletFloatHost != null) detachWalletFromFloat();
+        if (isWalletVisible()) hideWallet();
+        WebView dead = walletWeb;
+        walletWeb = null;
+        if (dead != null) {
+            try {
+                ViewGroup parent = dead.getParent() instanceof ViewGroup
+                        ? (ViewGroup) dead.getParent() : null;
+                if (parent != null) parent.removeView(dead);
+                dead.destroy();
+            } catch (Throwable ignored) {}
+        }
+        if (walletCancel != null) {
+            try {
+                ViewGroup parent = walletCancel.getParent() instanceof ViewGroup
+                        ? (ViewGroup) walletCancel.getParent() : null;
+                if (parent != null) parent.removeView(walletCancel);
+            } catch (Throwable ignored) {}
+            walletCancel = null;
+        }
+    }
+
     private void cancelWalletRequests() {
         try {
             walletCanceledAt = System.currentTimeMillis();
@@ -3917,10 +4801,14 @@ public class SiteActivity extends Activity {
             walletPending.clear();
             walletQueue.clear();
             interactivePending = false;
+            floatingKeepForRequest = false;
+            floatingConnectInProgress = false;
+            floatingNextNativeConfirmed = false;
+            floatingApproved.clear();
             walletPageReady = false;
             if (walletWeb != null) {
                 walletWeb.stopLoading();
-                walletWeb.loadUrl(WALLET_URL);
+                loadWalletPage();
             }
             hideWallet();
             Toast.makeText(this, "已取消连接", Toast.LENGTH_SHORT).show();
@@ -4033,13 +4921,12 @@ public class SiteActivity extends Activity {
             nativeApprovedExpiry.clear();
             authPrefs.edit().remove("native_approved_origins").remove("native_approved_expiry").apply();
             walletCanceledAt = System.currentTimeMillis();
+            markWalletNamespaceForReset(this, walletNamespace);
             if (walletWeb != null) {
                 walletPageReady = false;
                 walletWeb.stopLoading();
-                walletWeb.loadUrl(WALLET_URL + "&reset=1");
+                loadWalletPage();
             }
-            getSharedPreferences("deweb_shell", MODE_PRIVATE)
-                    .edit().putBoolean("wallet_reset_pending", true).apply();
             broadcastWalletDisconnected();
             if (clearCloud) disconnectAllInstances();
         } catch (Throwable t) {
@@ -4052,9 +4939,31 @@ public class SiteActivity extends Activity {
             if (isSiteLocked()) return;
             JSONObject msg = new JSONObject(message.getData() == null ? "{}" : message.getData());
             String type = msg.optString("type");
+            if ("wallet_reset_done".equals(type)) {
+                if (msg.optBoolean("ok")) {
+                    clearWalletReset(this, walletNamespace);
+                } else {
+                    String error = msg.optString("message");
+                    Log.w(TAG, "wallet reset failed: " + error);
+                    Toast.makeText(this,
+                            error.isEmpty() ? "钱包缓存清理失败，请重试" : error,
+                            Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
             if ("focus".equals(type)) {
                 if (floatingKeepForRequest) return;
-                if (hasRecentGesture()) showWallet();
+                String focusWindowId = msg.optString("windowId");
+                if (focusWindowId.isEmpty()) {
+                    // No origin window: never use another window's click.
+                    return;
+                }
+                for (SiteWindow w : allWindows()) {
+                    if (w != null && focusWindowId.equals(w.walletWindowId)) {
+                        if (hasRecentGesture(w)) showWallet();
+                        return;
+                    }
+                }
                 return;
             }
             if ("accounts".equals(type)) {
@@ -4062,10 +4971,16 @@ public class SiteActivity extends Activity {
                 boolean had = cachedAccounts != null && cachedAccounts.length() > 0;
                 cachedAccounts = (list != null && list.length() > 0) ? list : null;
                 if (cachedAccounts != null) {
-                    try { MainActivity.enforceCloudSessionForWallet(cachedAccounts.optString(0), null); } catch (Throwable ignored) {}
+                    String first = cachedAccounts.optString(0);
+                    try { MembershipManager.saveAddress(this, first); } catch (Throwable ignored) {}
+                    try { MainActivity.enforceCloudSessionForWallet(first, null); } catch (Throwable ignored) {}
                 } else if (had) {
+                    // The shell wallet really disconnected; keeping the old
+                    // membership address would show Pro for a gone account.
+                    try { MembershipManager.clear(this); } catch (Throwable ignored) {}
                     try { MainActivity.clearCloudSessionForSiteDisconnect(); } catch (Throwable ignored) {}
                 }
+                if (had || cachedAccounts != null) notifyMembershipChanged();
                 return;
             }
             if ("chain".equals(type)) {
@@ -4114,11 +5029,19 @@ public class SiteActivity extends Activity {
                 cachedChainHint = target;
             }
             if (pending.reply != null) pending.reply.postMessage(out.toString());
-            interactivePending = false;
-            floatingKeepForRequest = false;
-            floatingConnectInProgress = false;
-            maybeRefloatAfterWallet(pending);
-            hideWallet();
+            if (hasOtherInteractiveWalletWork()) {
+                // Another interactive request is still queued (possibly from
+                // another window). Hiding here would strand its confirm box.
+                // Only force the UI up when that request actually needs it;
+                // a nativeConfirmed request already has its authorization.
+                if (hasOtherInteractiveWalletUi() && !isWalletVisible()) showWallet();
+            } else {
+                interactivePending = false;
+                floatingKeepForRequest = false;
+                floatingConnectInProgress = false;
+                maybeRefloatAfterWallet(pending);
+                hideWallet();
+            }
         } catch (Exception e) {
             Log.e(TAG, "wallet response failed", e);
         }
@@ -4132,13 +5055,50 @@ public class SiteActivity extends Activity {
                 || s.equals("okx") || s.equals("okxwallet") || s.equals("okxweb3");
     }
 
+    private static String shortHash(String raw) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(String.valueOf(raw == null ? "" : raw)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++)
+                sb.append(String.format(java.util.Locale.ROOT, "%02x", d[i]));
+            return sb.toString();
+        } catch (Throwable t) {
+            return Integer.toHexString(String.valueOf(raw).hashCode());
+        }
+    }
+
+    private Set<String> walletOriginsFor(String raw) {
+        Set<String> out = new HashSet<>();
+        try {
+            Uri u = Uri.parse(raw == null ? "" : raw);
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) return out;
+            host = host.toLowerCase(java.util.Locale.ROOT);
+            String bare = host.startsWith("www.") ? host.substring(4) : host;
+            String port = u.getPort() > 0 ? ":" + u.getPort() : "";
+            out.add("https://" + bare + port);
+            out.add("https://www." + bare + port);
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private boolean sharesGrantOrigin(Set<String> origins) {
+        for (String origin : origins) {
+            if (walletGrantOrigins.contains(origin)) return true;
+        }
+        return false;
+    }
+
     private String siteOrigin(String url) {
         try {
             Uri u = Uri.parse(url == null ? "" : url);
             if (!"https".equalsIgnoreCase(u.getScheme())) return null;
             String host = u.getHost();
             if (host == null || host.isEmpty()) return null;
-            if ("appassets.androidplatform.net".equalsIgnoreCase(host)) return null;
+            if ("appassets.androidplatform.net".equalsIgnoreCase(host)
+                    || isWalletVirtualHost(host)) return null;
             return "https://" + host + (u.getPort() > 0 ? ":" + u.getPort() : "");
         } catch (Throwable t) { return null; }
     }
@@ -4148,7 +5108,7 @@ public class SiteActivity extends Activity {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
         String path = uri.getPath() == null ? "" : uri.getPath();
-        return scheme.equals("https") && host.equals("appassets.androidplatform.net")
+        return scheme.equals("https") && host.equals(walletHost)
                 && path.startsWith("/assets/wallet/");
     }
 
@@ -4196,7 +5156,8 @@ public class SiteActivity extends Activity {
                         finish();
                     })
                     .show();
-            try { GlassUi.hardenTree(addDialog.getWindow().getDecorView()); } catch (Throwable ignored) {}
+            try { GlassUi.hardenTree(addDialog.getWindow().getDecorView(), true); } catch (Throwable ignored) {}
+            GlassUi.hideOtherOverlays(addDialog.getWindow());
             try { GlassUi.secureDialog(addDialog, PrivacyPrefs.isEnabled(this) || isSiteLocked()); } catch (Throwable ignored) {}
         } catch (Exception e) {
             Toast.makeText(this, "添加失败", Toast.LENGTH_SHORT).show();
@@ -4212,6 +5173,7 @@ public class SiteActivity extends Activity {
             String host = u.getHost();
             if (host == null || host.isEmpty()) return false;
             if ("appassets.androidplatform.net".equalsIgnoreCase(host)) return false;
+            if (isWalletVirtualHost(host)) return false;
             return true;
         } catch (Throwable t) {
             return false;
@@ -4419,13 +5381,21 @@ public class SiteActivity extends Activity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(44), dp(44));
         lp.setMargins(dp(4), 0, dp(4), 0);
         b.setLayoutParams(lp);
-        GlassUi.hardenTree(b);
+        GlassUi.hardenTree(b, true);
         return b;
     }
 
     @Override
     public void onUserInteraction() {
         super.onUserInteraction();
+        // The tap that dismisses the keyguard (or a tap on our lock overlay)
+        // is not "show me the site": minimizing floats here left them as 1x1
+        // windows after unlock.
+        if (isSiteLocked()) return;
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) return;
+        } catch (Throwable ignored) {}
         if (!floatingSessions.isEmpty() && !floatingKeepForRequest) {
             for (FloatingSession f : new ArrayList<>(floatingSessions)) {
                 if (!f.minimized) minimizeFloating(f);
@@ -4459,7 +5429,11 @@ public class SiteActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_OVERLAY) {
             if (Settings.canDrawOverlays(this)) createFloatingWindow();
-            else Toast.makeText(this, "未授予悬浮窗权限", Toast.LENGTH_SHORT).show();
+            else {
+                shortcutFloatingGrant = false;
+                shortcutFloatingPending = false;
+                Toast.makeText(this, "未授予悬浮窗权限", Toast.LENGTH_SHORT).show();
+            }
             return;
         }
         if (requestCode == REQ_UNLOCK) {
@@ -4482,11 +5456,16 @@ public class SiteActivity extends Activity {
         lockedWindow = null;
         restoreFloatingAfterLock();
         applyScreenshotProtection();
+        notifyLockChanged();
         Toast.makeText(this, "已解锁", Toast.LENGTH_SHORT).show();
     }
 
     @Override
     protected void onDestroy() {
+        if (fileChooser != null) fileChooser.cancel();
+        mainHandler.removeCallbacks(walletLoadTimeout);
+        for (Runnable timeout : walletTimeouts) mainHandler.removeCallbacks(timeout);
+        walletTimeouts.clear();
         disposeFloatingOnDestroy();
         if (currentRef != null && currentRef.get() == this) currentRef.clear();
         liveRefs.removeIf(ref -> { if (ref == null) return true; SiteActivity a = ref.get(); return a == null || a == this; });
@@ -4523,8 +5502,35 @@ public class SiteActivity extends Activity {
         String chainHint = "56";
         String walletWindowId = "unknown";
         boolean forceConnect;
+        long lastGestureAt;
+        final Set<String> walletBridgeOrigins = new HashSet<>();
         View resizeView;
         int preLeft, preTop, preWidth, preHeight;
+    }
+
+    private final List<Runnable> walletTimeouts = new ArrayList<>();
+
+    /** The 180s wallet-request timeout; cancelled with the Activity. */
+    private final class WalletTimeout implements Runnable {
+        private final String walletId;
+        WalletTimeout(String walletId) { this.walletId = walletId; }
+
+        @Override
+        public void run() {
+            walletTimeouts.remove(this);
+            PendingWallet expired = walletPending.remove(walletId);
+            if (expired != null) {
+                walletQueue.removeIf(q -> walletId.equals(q.optString("id")));
+                if (!hasOtherInteractiveWalletWork()) {
+                    interactivePending = false;
+                    floatingKeepForRequest = false;
+                    floatingConnectInProgress = false;
+                    detachWalletFromFloat();
+                    maybeRefloatAfterWallet(expired);
+                }
+                sendSiteError(expired, -32603, "wallet request timed out");
+            }
+        }
     }
 
     private static class PendingWallet {
@@ -4533,12 +5539,15 @@ public class SiteActivity extends Activity {
         final JavaScriptReplyProxy reply;
         final SiteWindow window;
         final String switchTo;
-        PendingWallet(String siteId, String method, JavaScriptReplyProxy reply, SiteWindow window, String switchTo) {
+        final boolean nativeConfirmed;
+        PendingWallet(String siteId, String method, JavaScriptReplyProxy reply,
+                      SiteWindow window, String switchTo, boolean nativeConfirmed) {
             this.siteId = siteId;
             this.method = method;
             this.reply = reply;
             this.window = window;
             this.switchTo = switchTo;
+            this.nativeConfirmed = nativeConfirmed;
         }
     }
 }

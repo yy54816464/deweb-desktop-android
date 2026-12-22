@@ -31,6 +31,7 @@ public final class MembershipManager {
     private static final String PREF = "deweb_shell";
     private static final String KEY_ADDRESS = "last_wallet_address";
     private static final String KEY_CIRCUIT = "member_circuit";
+    private static final String KEY_CIRCUIT_ADDR = "member_circuit_addr";
     private static final String KEY_CHECKED = "member_circuit_checked_at";
     private static final String SELECTOR_IS_PRO = "0x41b99a80"; // isPro(address)
 
@@ -74,6 +75,7 @@ public final class MembershipManager {
             p.edit()
                     .putString(KEY_ADDRESS, normalized)
                     .remove(KEY_CIRCUIT)
+                    .remove(KEY_CIRCUIT_ADDR)
                     .remove(KEY_CHECKED)
                     .apply();
         }
@@ -83,8 +85,15 @@ public final class MembershipManager {
         prefs(context).edit()
                 .remove(KEY_ADDRESS)
                 .remove(KEY_CIRCUIT)
+                .remove(KEY_CIRCUIT_ADDR)
                 .remove(KEY_CHECKED)
                 .apply();
+    }
+
+    /** The cached circuit flag only applies to the address it was verified for. */
+    private static boolean circuitCacheMatches(SharedPreferences p) {
+        String addr = p.getString(KEY_ADDRESS, "");
+        return !addr.isEmpty() && addr.equals(p.getString(KEY_CIRCUIT_ADDR, ""));
     }
 
     public static boolean isAlphaFree() {
@@ -100,12 +109,13 @@ public final class MembershipManager {
         String addr = address(context);
         if (addr.isEmpty()) return false;
         if (isAlphaFree()) return true;
-        return prefs(context).getBoolean(KEY_CIRCUIT, false);
+        SharedPreferences p = prefs(context);
+        return circuitCacheMatches(p) && p.getBoolean(KEY_CIRCUIT, false);
     }
 
     public static boolean isCircuitPro(Context context) {
-        String addr = address(context);
-        return !addr.isEmpty() && prefs(context).getBoolean(KEY_CIRCUIT, false);
+        SharedPreferences p = prefs(context);
+        return circuitCacheMatches(p) && p.getBoolean(KEY_CIRCUIT, false);
     }
 
     public static String summary(Context context) {
@@ -140,7 +150,7 @@ public final class MembershipManager {
         SharedPreferences pref = prefs(context);
         boolean cached = pref.getBoolean(KEY_CIRCUIT, false);
         long checkedAt = pref.getLong(KEY_CHECKED, 0L);
-        if (cached && System.currentTimeMillis() - checkedAt < 5 * 60 * 1000L) {
+        if (cached && circuitCacheMatches(pref) && System.currentTimeMillis() - checkedAt < 5 * 60 * 1000L) {
             REFRESHING.set(false);
             callback.onResult(true, "电路会员", 0);
             return;
@@ -165,7 +175,8 @@ public final class MembershipManager {
                     }
                 }, "deweb-circuit-rpc").start();
             }
-            try { latch.await(4500, TimeUnit.MILLISECONDS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            // Each RPC call allows 5s; do not cut the wait below that.
+            try { latch.await(5500, TimeUnit.MILLISECONDS); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
             try {
                 // Require two independent sources (2 RPCs, or 1 RPC + API).
                 // A single hijacked RPC must not be able to grant Pro.
@@ -179,18 +190,32 @@ public final class MembershipManager {
                     boolean allRpcErrored = errors[0] == XLAYER_RPCS.length;
                     if (viaApi && (yes[0] >= 1 || noRpcCompleted || allRpcErrored)) confirmed = true;
                 }
+                // Discard a stale result if the wallet address changed while the
+                // RPC calls were in flight (A -> B switch must not grant B Pro).
+                String currentAddr = prefs(app).getString(KEY_ADDRESS, "");
+                if (!currentAddr.equalsIgnoreCase(addr)) {
+                    // Always answer the caller; otherwise the UI can stay on
+                    // "checking membership" forever after an account switch.
+                    callback.onResult(false, "钱包已切换，已取消本次校验", 0);
+                    return;
+                }
                 boolean oldCached = pref.getBoolean(KEY_CIRCUIT, false);
+                boolean definitivelyRevoked = no[0] >= 2 && errors[0] == 0;
                 if (confirmed) {
                     pref.edit().putBoolean(KEY_CIRCUIT, true)
+                            .putString(KEY_CIRCUIT_ADDR, addr)
                             .putLong(KEY_CHECKED, System.currentTimeMillis()).apply();
                     callback.onResult(true, "电路会员已生效", 0);
-                } else if (oldCached) {
-                    callback.onResult(true, "电路会员已确认；本次校验未完成", 0);
-                } else if (no[0] >= 2 && errors[0] == 0) {
+                } else if (definitivelyRevoked) {
+                    // Two independent RPCs say the address is no longer Pro;
+                    // revoke even if a previous check had cached true.
                     pref.edit().putBoolean(KEY_CIRCUIT, false)
+                            .putString(KEY_CIRCUIT_ADDR, addr)
                             .putLong(KEY_CHECKED, System.currentTimeMillis()).apply();
                     if (isAlphaFree()) callback.onResult(true, "Alpha 测试期免费 Pro", ALPHA_FREE_UNTIL);
                     else callback.onResult(true, "未开通电路会员", 0);
+                } else if (oldCached) {
+                    callback.onResult(true, "电路会员已确认；本次校验未完成", 0);
                 } else {
                     if (isAlphaFree()) callback.onResult(true, "Alpha 测试期免费 Pro", ALPHA_FREE_UNTIL);
                     else callback.onResult(false, "电路会员验证未完成：" + lastError[0], 0);

@@ -4,8 +4,10 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.KeyguardManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
@@ -46,16 +48,22 @@ import android.widget.Toast;
 
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.content.pm.Signature;
+import android.graphics.Bitmap;
+import android.graphics.drawable.Icon;
 import android.util.Base64;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -127,7 +135,7 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private BrandSplashView splashView;
-    private boolean officialFallback;
+    private volatile boolean officialFallback;
     private static final String LEGAL_VERSION = "2026-11-18-v1";
     private volatile TapeVerifier.Result verifiedMain;
     private volatile CountDownLatch verifyLatch = new CountDownLatch(1);
@@ -146,16 +154,27 @@ public class MainActivity extends Activity {
     private volatile boolean selfTestNavLeak;
     private volatile boolean selfTestNavTested;
     private long lastProOpenAt;
+    private long lastPinAt;
     private TextView status;
     private WebFileChooser fileChooser;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // OEM launchers may start the Desk right after the shortcut trampoline.
+        // Finish before any view is built so the Desk never flashes a frame.
+        if (savedInstanceState == null && shortcutLaunchAt > 0
+                && System.currentTimeMillis() - shortcutLaunchAt < SHORTCUT_CREATE_SUPPRESS_MS) {
+            shortcutLaunchAt = 0;
+            finish();
+            return;
+        }
         mainRef = new WeakReference<>(this);
         fileChooser = new WebFileChooser(this);
         CrashLog.install(this);
         CrashLog.clearOnNewVersion(this);
+        migratePinnedShortcutActivities();
+        PinSites.reconcilePinnedShortcuts(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -225,7 +244,9 @@ public class MainActivity extends Activity {
         settingsLp.setMargins(0, 0, dp(10), 0);
         topBar.addView(settings, settingsLp);
 
-        GlassUi.hardenTree(topBar);
+        // Our own shortcut float sits above every window and makes it
+        // "partially obscured"; app chrome must still accept taps.
+        GlassUi.hardenTree(topBar, true);
         root.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
@@ -255,6 +276,7 @@ public class MainActivity extends Activity {
         shell.addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(shell);
+        GlassUi.hideOtherOverlays(getWindow());
         splashView = new BrandSplashView(this);
         shell.addView(splashView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -276,10 +298,22 @@ public class MainActivity extends Activity {
             getWindow().getDecorView().setSystemUiVisibility(flags);
         } catch (Throwable ignored) {}
         root.requestApplyInsets();
+        // Debug-only pin test: accept consent for this isolated debug build so
+        // the shortcut flow can be exercised without tapping through the UI.
+        if (BuildConfig.DEBUG && getIntent() != null
+                && getIntent().getBooleanExtra("__pin_test", false)) {
+            getSharedPreferences("deweb_shell", MODE_PRIVATE).edit()
+                    .putString("legal_accepted_version", LEGAL_VERSION).apply();
+        }
         if (legalAccepted()) {
             startAppAfterConsent();
         } else {
             showLegalConsentDialog();
+        }
+        if (BuildConfig.DEBUG && getIntent() != null
+                && getIntent().getBooleanExtra("__pin_test", false)) {
+            root.postDelayed(() -> handlePinRequest(
+                    "https://example.com/?v=pin-test", "Pin Test", "web"), 2500);
         }
         root.post(() -> WebViewGuard.warnIfOld(this));
     }
@@ -318,7 +352,9 @@ public class MainActivity extends Activity {
                     if (path != null && !path.isEmpty() && !"/".equals(path)) {
                         return localAssetResponse("path-locked.html", "path-blocked");
                     }
-                    try { verifyLatch.await(20, TimeUnit.SECONDS); } catch (Throwable ignored) {}
+                    // TapeVerifier can spend up to 20s fetching plus 3.5s on
+                    // chainInfo; a 20s wait here locked users out on slow links.
+                    try { verifyLatch.await(40, TimeUnit.SECONDS); } catch (Throwable ignored) {}
                     TapeVerifier.Result vr = verifiedMain;
                     if (vr == null || !vr.ok || vr.bytes == null) {
                         officialFallback = true;
@@ -382,6 +418,10 @@ public class MainActivity extends Activity {
                             Intent i = new Intent(MainActivity.this, SiteActivity.class);
                             i.putExtra("url", uri.toString());
                             i.putExtra("chain", "web");
+                            i.putExtra("desktop", false);
+                            // Mobile UA for Turnstile, but Desk-opened sites
+                            // still get the wallet bridge and OKX deep links.
+                            i.putExtra("wallet_granted", true);
                             startActivity(i);
                             return true;
                         } catch (Throwable ignored) {}
@@ -447,6 +487,24 @@ public class MainActivity extends Activity {
         }
 
         String bridgeJs = readAsset("bridge.js");
+        boolean pinSupported = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                ShortcutManager pinManager = (ShortcutManager) getSystemService(SHORTCUT_SERVICE);
+                pinSupported = pinManager != null && pinManager.isRequestPinShortcutSupported();
+            }
+        } catch (Throwable ignored) {}
+        // Injected before page-fix so the Desk can hide the pin item on devices
+        // without Android's requestPinShortcut (HarmonyOS/卓易通, old launchers).
+        WebViewCompat.addDocumentStartJavaScript(webView,
+                "(function(){window.__dewebPinSupported=" + pinSupported + ";})()",
+                ALLOWED_ORIGINS);
+        // First entry in the app defaults the Web Desk to day mode. The Desk
+        // stores the user's explicit choice under this key; if it is absent we
+        // seed 'light' before the page's own early theme script runs.
+        WebViewCompat.addDocumentStartJavaScript(webView,
+                "(function(){try{if(localStorage.getItem('deweb.desktop.theme.v1')==null){localStorage.setItem('deweb.desktop.theme.v1','light');}}catch(e){}})()",
+                CLOUD_ALLOWED_ORIGINS);
         WebViewCompat.addDocumentStartJavaScript(webView, readAsset("page-fix.js"), ALLOWED_ORIGINS);
         WebViewCompat.addDocumentStartJavaScript(webView, readAsset("verify-badge.js"), ALLOWED_ORIGINS);
         WebViewCompat.addDocumentStartJavaScript(webView, readAsset("pro-bridge.js"), ALLOWED_ORIGINS);
@@ -471,7 +529,13 @@ public class MainActivity extends Activity {
     }
 
     private boolean legalAccepted() {
-        return LEGAL_VERSION.equals(getSharedPreferences("deweb_shell", MODE_PRIVATE)
+        return isLegalAccepted(this);
+    }
+
+    /** Shared with the exported shortcut/wrapper trampolines. */
+    static boolean isLegalAccepted(Context context) {
+        if (context == null) return false;
+        return LEGAL_VERSION.equals(context.getSharedPreferences("deweb_shell", Context.MODE_PRIVATE)
                 .getString("legal_accepted_version", ""));
     }
 
@@ -549,7 +613,8 @@ public class MainActivity extends Activity {
             });
         });
         dialog.show();
-        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockRequested());
+        GlassUi.hideOtherOverlays(dialog.getWindow());
+        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockFlagSet());
     }
 
     private String legalDocText(int which) {
@@ -671,9 +736,11 @@ public class MainActivity extends Activity {
                 SharedPreferences sp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
                 if (sp.getBoolean("return_to_site_after_settings", false)) {
                     sp.edit().remove("return_to_site_after_settings").apply();
-                    Intent i = new Intent(MainActivity.this, SiteActivity.class);
-                    i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-                    startActivity(i);
+                    // Return to the site window that opened these settings:
+                    // finishing the Desk reveals the site (same task or the
+                    // shortcut task); starting a bare SiteActivity had no URL
+                    // and immediately finished.
+                    finish();
                 }
             } catch (Throwable ignored) {}
         });
@@ -992,7 +1059,7 @@ public class MainActivity extends Activity {
         ScrollView settingsScroll = new ScrollView(this);
         settingsScroll.setFillViewport(false);
         settingsScroll.addView(panel);
-        GlassUi.hardenTree(settingsScroll);
+        GlassUi.hardenTree(settingsScroll, true);
         dialog.setContentView(settingsScroll);
         dialog.setCancelable(true);
         dialog.setCanceledOnTouchOutside(false);
@@ -1009,7 +1076,8 @@ public class MainActivity extends Activity {
         }
 
         dialog.show();
-        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockRequested());
+        GlassUi.hideOtherOverlays(dialog.getWindow());
+        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockFlagSet());
     }
 
     private void showDisclaimer() {
@@ -1134,8 +1202,7 @@ public class MainActivity extends Activity {
         closeLp.topMargin = dp(8);
         panel.addView(close, closeLp);
 
-        GlassUi.hardenTree(panel);
-        GlassUi.hardenTree(panel);
+        GlassUi.hardenTree(panel, true);
         dialog.setContentView(panel);
         Window window = dialog.getWindow();
         if (window != null) {
@@ -1157,11 +1224,36 @@ public class MainActivity extends Activity {
             }
         });
         dialog.show();
-        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockRequested());
+        GlassUi.hideOtherOverlays(dialog.getWindow());
+        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockFlagSet());
     }
 
     private static final String CLOUD_API = "https://api.dewebdesk.link";
     private static WeakReference<MainActivity> mainRef = new WeakReference<>(null);
+    private static volatile long shortcutLaunchAt = 0L;
+    private static final long SHORTCUT_SUPPRESS_MS = 4000L;
+    private static final long SHORTCUT_CREATE_SUPPRESS_MS = 1200L;
+
+    /**
+     * Some OEM launchers (Honor) start the app's main activity together with
+     * the shortcut intent even when the shortcut targets the trampoline. Move
+     * that Desk task to the back so the shortcut's site is the only visible
+     * window. Never remove the task: SiteActivity windows opened from the Desk
+     * live in it and would be destroyed with their state.
+     */
+    static void hideForShortcutLaunch() {
+        shortcutLaunchAt = System.currentTimeMillis();
+        MainActivity activity = mainRef == null ? null : mainRef.get();
+        if (activity != null && !activity.isFinishing()) {
+            try {
+                // Finish only the Desk activity: never remove the task, because
+                // SiteActivity windows opened from the Desk live in it.
+                activity.finish();
+            } catch (Throwable ignored) {
+                try { activity.moveTaskToBack(true); } catch (Throwable ignored2) {}
+            }
+        }
+    }
 
     private void clearCloudSessionCookies() {
         clearCloudSessionCookies(() -> {
@@ -1337,8 +1429,8 @@ public class MainActivity extends Activity {
         Set<String> revoked = new HashSet<>(sp.getStringSet("wallet_revoke_origins", new HashSet<>()));
         revoked.addAll(approved);
         SiteActivity.mergeRevokedOrigins(sp, revoked);
-        sp.edit().putBoolean("wallet_reset_pending", true)
-                .remove("native_approved_origins").remove("native_approved_expiry").apply();
+        SiteActivity.markAllWalletNamespacesForReset(this);
+        sp.edit().remove("native_approved_origins").remove("native_approved_expiry").apply();
         SiteActivity.disconnectAllInstances();
         MembershipManager.clear(this);
         SiteActivity.notifyMembershipChanged();
@@ -1386,6 +1478,7 @@ public class MainActivity extends Activity {
 
     private void maybeAutoCheckUpdates() {
         try {
+            if (BuildConfig.UPDATE_MANIFEST == null || BuildConfig.UPDATE_MANIFEST.isEmpty()) return;
             SharedPreferences sp = getSharedPreferences("deweb_shell", MODE_PRIVATE);
             if (!sp.getBoolean("auto_update_check", true)) return;
             long last = sp.getLong("last_update_check", 0L);
@@ -1400,6 +1493,10 @@ public class MainActivity extends Activity {
     }
 
     private void checkForUpdate(TextView status) {
+        if (BuildConfig.UPDATE_MANIFEST == null || BuildConfig.UPDATE_MANIFEST.isEmpty()) {
+            if (status != null) status.setText(versionStatusBase() + " · 更新通道未配置");
+            return;
+        }
         if (status != null) status.setText(versionStatusBase() + " · 正在检查更新...");
         new Thread(() -> {
             int latestCode = 0;
@@ -1508,11 +1605,12 @@ public class MainActivity extends Activity {
         return BuildConfig.UPDATE_MANIFEST;
     }
 
-    /** Update/alert dialogs get the same partial-obscuring protection as panels. */
+    /** Non-security dialogs stay tappable under our own shortcut float. */
     private void showHardenedDialog(AlertDialog.Builder builder) {
         AlertDialog dialog = builder.show();
-        try { GlassUi.hardenTree(dialog.getWindow().getDecorView()); } catch (Throwable ignored) {}
-        try { GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockRequested()); } catch (Throwable ignored) {}
+        GlassUi.hideOtherOverlays(dialog.getWindow());
+        try { GlassUi.hardenTree(dialog.getWindow().getDecorView(), true); } catch (Throwable ignored) {}
+        try { GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockFlagSet()); } catch (Throwable ignored) {}
     }
 
     private void setUpdateStatus(TextView status, String text) {
@@ -1601,6 +1699,9 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(true);
         getSharedPreferences("deweb_shell", MODE_PRIVATE).edit().putBoolean("site_locked", false).apply();
         applyScreenshotProtection();
+        // Desk-side unlock must reach live site windows/floats too; a
+        // background shortcut float never resumes and cannot self-sync.
+        SiteActivity.notifyLockChanged();
         Toast.makeText(this, "已解锁", Toast.LENGTH_SHORT).show();
     }
 
@@ -1666,7 +1767,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         closeLp.topMargin = dp(10);
         panel.addView(close, closeLp);
-        GlassUi.hardenTree(panel);
+        GlassUi.hardenTree(panel, true);
 
         dialog.setContentView(panel);
         Window window = dialog.getWindow();
@@ -1689,7 +1790,8 @@ public class MainActivity extends Activity {
             }
         });
         dialog.show();
-        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockRequested());
+        GlassUi.hideOtherOverlays(dialog.getWindow());
+        GlassUi.secureDialog(dialog, PrivacyPrefs.isEnabled(this) || appLockFlagSet());
     }
 
     private boolean isMainOrigin(Uri u) {
@@ -1717,8 +1819,7 @@ public class MainActivity extends Activity {
             if ("disconnect".equals(method)) {
                 // Cloud sign-out must also drop the native wallet session cache
                 // and any wallet connection held by site windows.
-                getSharedPreferences("deweb_shell", MODE_PRIVATE)
-                        .edit().putBoolean("wallet_reset_pending", true).apply();
+                SiteActivity.markAllWalletNamespacesForReset(this);
                 // Drop the HttpOnly cloud cookie immediately. Capture it first
                 // so the server token can also be revoked best-effort.
                 String cloudCookie = null;
@@ -1836,7 +1937,7 @@ public class MainActivity extends Activity {
 
     private static boolean isValidCloudSignMessage(String message) {
         if (message == null || message.length() > 420) return false;
-        return message.matches("^DeWEB Cloud Sync\nAddress: 0x[0-9a-fA-F]{40}\nNonce: [0-9a-fA-F]{32}\nIssued At: [^\\n]+\n(?:Origin: [^\\n]{1,200}\n)?Chain: BSC$");
+        return message.matches("^DeWEB Cloud Sync\nAddress: 0x[0-9a-fA-F]{40}\nNonce: [0-9a-fA-F]{32}\nIssued At: \\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z\nChain: BSC$");
     }
 
     private void onBridgeMessage(WebMessageCompat message, Uri sourceOrigin, boolean isMainFrame, JavaScriptReplyProxy replyProxy) {
@@ -1849,6 +1950,16 @@ public class MainActivity extends Activity {
             Log.d(TAG, who + method);
             runOnUiThread(() -> status.setText(who + method));
 
+            if ("deweb_pin_site".equals(method)) {
+                if (!isMainFrame || !isMainOrigin(sourceOrigin)) return;
+                JSONArray pinParams = req.optJSONArray("params");
+                String pinUrl = pinParams != null ? pinParams.optString(0, "") : "";
+                String pinTitle = pinParams != null ? pinParams.optString(1, "") : "";
+                String pinChain = pinParams != null ? pinParams.optString(2, "web") : "web";
+                runOnUiThread(() -> handlePinRequest(pinUrl, pinTitle, pinChain));
+                return;
+            }
+
             if ("deweb_open_site".equals(method)) {
                 if (!isMainFrame || !isMainOrigin(sourceOrigin)) return;
                 JSONArray p = req.optJSONArray("params");
@@ -1860,7 +1971,13 @@ public class MainActivity extends Activity {
                     Intent i = new Intent(this, SiteActivity.class);
                     i.putExtra("url", u.toString());
                     i.putExtra("chain", chain);
-                    i.putExtra("desktop", true);
+                    // Desk sub-sites must use the same mobile UA as pinned
+                    // shortcuts: Cloudflare Turnstile rejects the Windows
+                    // desktop UA fingerprint inside an Android WebView.
+                    i.putExtra("desktop", false);
+                    // Do not tie the wallet to desktop mode: the mobile-UA
+                    // Desk site still needs the provider and okx:// handling.
+                    i.putExtra("wallet_granted", true);
                     startActivity(i);
                 }
                 return;
@@ -1907,6 +2024,140 @@ public class MainActivity extends Activity {
             Log.e(TAG, "bridge parse failed", e);
             runOnUiThread(() -> status.setText("bridge error: " + e.getMessage()));
         }
+    }
+
+    /**
+     * Pin a site from the verified main container. Runs on the UI thread.
+     *
+     * Android-only: request a launcher shortcut. HarmonyOS/卓易通 and any
+     * launcher without requestPinShortcut simply get a toast; there is no
+     * wrapper-APK or copy-config fallback.
+     */
+    private void handlePinRequest(String rawUrl, String rawTitle, String rawChain) {
+        if (isFinishing() || isDestroyed()) return;
+        if (appLockOverlay != null && appLockOverlay.getVisibility() == View.VISIBLE) return;
+        if (appLockRequested()) return;
+        long now = System.currentTimeMillis();
+        if (now - lastPinAt < 1500) return;
+        lastPinAt = now;
+
+        String url = rawUrl == null ? "" : rawUrl.trim();
+        if (!PinSites.isValidUrl(url)) {
+            Toast.makeText(this, "无法固定：仅支持 https 链接", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (PinSites.isOfficialHost(url)) {
+            Toast.makeText(this, "官方主站已内置，无需固定", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String title = PinSites.cleanTitle(rawTitle, PinSites.hostOf(url));
+        String chain = PinSites.normalizeChain(rawChain);
+
+        // The capability check is authoritative. Do NOT add a brand/property
+        // heuristic: Huawei/Honor Android phones expose hw_sc.* properties and
+        // would be misdetected as HarmonyOS, losing requestPinShortcut.
+        // Record the allowlist entry only after the pin request is accepted,
+        // so an unsupported/failed request never grants a silent entry.
+        if (Build.VERSION.SDK_INT >= 26 && requestPinShortcut(url, title, chain)) {
+            // The allowlist entry is written by PinResultReceiver only after
+            // the launcher reports RESULT_OK (the user actually accepted).
+            return;
+        }
+        Toast.makeText(this, "当前系统不支持桌面快捷方式（仅 Android）", Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean requestPinShortcut(String url, String title, String chain) {
+        if (Build.VERSION.SDK_INT < 26) return false;
+        try {
+            ShortcutManager manager = (ShortcutManager) getSystemService(SHORTCUT_SERVICE);
+            if (manager == null || !manager.isRequestPinShortcutSupported()) return false;
+            String id = PinSites.shortcutId(url);
+            String shortLabel = title.length() > 10 ? title.substring(0, 10) : title;
+            String longLabel = title.length() > 64 ? title.substring(0, 64) : title;
+            // The shortcut's "activity" is what some OEM launchers launch
+            // instead of the intent. Point it at the trampoline so the Desk's
+            // MainActivity is never started or brought to the foreground.
+            // Use DeWEB's own launcher icon, not a generated letter tile.
+            ShortcutInfo info = new ShortcutInfo.Builder(this, id)
+                    .setActivity(new ComponentName(this, ShortcutEntryActivity.class))
+                    .setShortLabel(shortLabel)
+                    .setLongLabel(longLabel)
+                    .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                    .setIntent(pinShortcutIntent(url, title, chain))
+                    .build();
+            try {
+                for (ShortcutInfo pinned : manager.getPinnedShortcuts()) {
+                    if (pinned != null && id.equals(pinned.getId())) {
+                        manager.updateShortcuts(Collections.singletonList(info));
+                        PinSites.rememberPinned(this, url, title, chain);
+                        Toast.makeText(this, "已在桌面", Toast.LENGTH_SHORT).show();
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            boolean requested = manager.requestPinShortcut(
+                    info, pinResultPendingIntent(url, title, chain).getIntentSender());
+            Toast.makeText(this, requested ? "已请求添加桌面快捷方式" : "系统未允许添加快捷方式",
+                    Toast.LENGTH_LONG).show();
+            return requested;
+        } catch (Throwable t) {
+            Log.w(TAG, "pin shortcut failed", t);
+            return false;
+        }
+    }
+
+    private PendingIntent pinResultPendingIntent(String url, String title, String chain) {
+        Intent callback = new Intent(this, PinResultReceiver.class);
+        callback.setAction(PinResultReceiver.ACTION);
+        callback.putExtra(ShortcutEntryActivity.EXTRA_URL, url);
+        callback.putExtra(ShortcutEntryActivity.EXTRA_TITLE, title);
+        callback.putExtra(ShortcutEntryActivity.EXTRA_CHAIN, chain);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getBroadcast(
+                this, PinSites.shortcutId(url).hashCode(), callback, flags);
+    }
+
+    private Intent pinShortcutIntent(String url, String title, String chain) {
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setClass(this, ShortcutEntryActivity.class);
+        intent.putExtra(ShortcutEntryActivity.EXTRA_URL, url);
+        intent.putExtra(ShortcutEntryActivity.EXTRA_TITLE, title);
+        intent.putExtra(ShortcutEntryActivity.EXTRA_CHAIN, chain);
+        return intent;
+    }
+
+    /**
+     * Best-effort migration for shortcuts pinned before the activity field was
+     * pointed at ShortcutEntryActivity. Some OEM launchers (notably Honor)
+     * launch getActivity() instead of getIntent(), which is why the Desk's
+     * MainActivity appeared together with the site. If updateShortcuts rejects
+     * the activity change, the user can simply remove and re-pin the icon.
+     */
+    private void migratePinnedShortcutActivities() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        try {
+            ShortcutManager manager = (ShortcutManager) getSystemService(SHORTCUT_SERVICE);
+            if (manager == null) return;
+            ComponentName entry = new ComponentName(this, ShortcutEntryActivity.class);
+            List<ShortcutInfo> updates = new ArrayList<>();
+            for (ShortcutInfo shortcut : manager.getPinnedShortcuts()) {
+                if (shortcut == null || shortcut.getId() == null
+                        || !shortcut.getId().startsWith("site-")) continue;
+                if (entry.equals(shortcut.getActivity())) continue;
+                Intent intent = shortcut.getIntent();
+                if (intent == null) continue;
+                ShortcutInfo.Builder builder = new ShortcutInfo.Builder(this, shortcut.getId())
+                        .setActivity(entry)
+                        .setIntent(intent);
+                CharSequence shortLabel = shortcut.getShortLabel();
+                CharSequence longLabel = shortcut.getLongLabel();
+                builder.setShortLabel(shortLabel == null ? "Site" : shortLabel);
+                if (longLabel != null) builder.setLongLabel(longLabel);
+                builder.setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher));
+                updates.add(builder.build());
+            }
+            if (!updates.isEmpty()) manager.updateShortcuts(updates);
+        } catch (Throwable ignored) {}
     }
 
     private int dp(float value) {
@@ -2063,6 +2314,11 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Pure read of the lock flag; never clears or toasts. */
+    private boolean appLockFlagSet() {
+        return getSharedPreferences("deweb_shell", MODE_PRIVATE).getBoolean("site_locked", false);
+    }
+
     /**
      * Reads the persisted app-lock flag. A lock with no device credential can
      * never be unlocked (requestAppUnlock only asks the user to set a screen
@@ -2073,6 +2329,10 @@ public class MainActivity extends Activity {
         if (!sp.getBoolean("site_locked", false)) return false;
         if (deviceIsSecure()) return true;
         sp.edit().putBoolean("site_locked", false).apply();
+        // Same class as the desk unlock path: broadcast so live site windows
+        // and background floats do not stay locked. Deferred to avoid
+        // re-entering syncLockUi from inside a lock check.
+        new android.os.Handler(getMainLooper()).post(SiteActivity::notifyLockChanged);
         Toast.makeText(this, "设备未设置锁屏密码，应用锁已自动解除", Toast.LENGTH_LONG).show();
         return false;
     }
@@ -2116,6 +2376,17 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
+    /** Called by SiteActivity when the global lock/privacy state changes. */
+    static void onExternalLockOrPrivacyChanged() {
+        MainActivity activity = mainRef == null ? null : mainRef.get();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            activity.syncAppLock();
+            activity.applyScreenshotProtection();
+        });
+    }
+
     private void syncAppLock() {
         if (appShell == null || isFinishing() || isDestroyed()) return;
         boolean locked = appLockRequested();
@@ -2138,6 +2409,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // A late MainActivity created by an OEM launcher alongside the
+        // shortcut trampoline: hide the Desk task, but never finish it, so the
+        // SiteActivity windows inside it keep running.
+        if (shortcutLaunchAt > 0 && System.currentTimeMillis() - shortcutLaunchAt < SHORTCUT_SUPPRESS_MS) {
+            shortcutLaunchAt = 0;
+            moveTaskToBack(true);
+            return;
+        }
         syncAppLock();
         applyScreenshotProtection();
         SiteActivity.notifyPrivacyChanged();
@@ -2340,6 +2619,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         try { if (mainRef != null && mainRef.get() == this) mainRef.clear(); } catch (Throwable ignored) {}
+        if (fileChooser != null) {
+            fileChooser.cancel();
+            fileChooser = null;
+        }
         if (webView != null) {
             webView.loadUrl("about:blank");
             webView.destroy();

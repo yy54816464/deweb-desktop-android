@@ -43,14 +43,17 @@ public class WalletHost {
         void onWalletDebug(String message);
         void onOpenUrl(Uri uri);
         void onReady();
+        void onLoadFailed();
     }
     public interface Response {
         void onResult(JSONObject message);
     }
 
-    public static final String WALLET_ORIGIN = "https://appassets.androidplatform.net";
-    private static final String WALLET_URL = WALLET_ORIGIN + "/assets/wallet/android-wallet.html?v=cloud3";
     private static final String BRIDGE = "dewebWalletBridge";
+    private final String walletNamespace;
+    private final String walletHost;
+    private final String walletOrigin;
+    private final String walletUrl;
 
     private final Activity activity;
     private final FrameLayout container;
@@ -60,11 +63,31 @@ public class WalletHost {
     private WebView web;
     private WebViewAssetLoader loader;
     private boolean ready;
+    private boolean loadFailed;
+    private final Runnable loadTimeout = this::failLoad;
+
+    private void failLoad() {
+        if (web == null || ready || loadFailed) return;
+        loadFailed = true;
+        web.removeCallbacks(loadTimeout);
+        if (listener != null) listener.onLoadFailed();
+    }
 
     public WalletHost(Activity activity, FrameLayout container, Listener listener) {
+        this(activity, container, listener, "desk");
+    }
+
+    public WalletHost(Activity activity, FrameLayout container, Listener listener,
+                      String walletNamespace) {
         this.activity = activity;
         this.container = container;
         this.listener = listener;
+        this.walletNamespace = walletNamespace == null || walletNamespace.isEmpty()
+                ? "desk" : walletNamespace;
+        this.walletHost = SiteActivity.walletHostFor(this.walletNamespace);
+        this.walletOrigin = "https://" + walletHost;
+        this.walletUrl = walletOrigin + "/assets/wallet/android-wallet.html?v=cloud3";
+        SiteActivity.registerWalletNamespace(activity, this.walletNamespace);
     }
 
     public WebView webView() { return web; }
@@ -72,7 +95,15 @@ public class WalletHost {
     public void start() { start(false); }
 
     public void start(boolean resetSession) {
-        if (web != null) return;
+        // A timed-out/failed host keeps a non-null web. Allow the caller to
+        // retry by tearing it down instead of requiring the whole window to be
+        // closed and reopened.
+        if (web != null) {
+            if (!loadFailed) return;
+            destroy();
+        }
+        loadFailed = false;
+        ready = false;
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
                 || !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             throw new IllegalStateException("WebView wallet bridge unavailable");
@@ -99,12 +130,17 @@ public class WalletHost {
         s.setCacheMode(WebSettings.LOAD_NO_CACHE);
         if (android.os.Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
 
-        Set<String> origins = new HashSet<>(Arrays.asList(WALLET_ORIGIN));
+        Set<String> origins = new HashSet<>(Arrays.asList(walletOrigin));
         WebViewCompat.addDocumentStartJavaScript(web, readAsset("wallet-shim.js"), origins);
         WebViewCompat.addWebMessageListener(web, BRIDGE, origins,
-                (view, message, sourceOrigin, isMainFrame, reply) -> onMessage(message));
+                (view, message, sourceOrigin, isMainFrame, reply) -> {
+                    // The wallet page is always the main frame; ignore any
+                    // same-origin subframe that tries to drive the bridge.
+                    if (isMainFrame) onMessage(message);
+                });
 
         loader = new WebViewAssetLoader.Builder()
+                .setDomain(walletHost)
                 .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(activity))
                 .build();
         web.setWebChromeClient(new WebChromeClient() {
@@ -132,16 +168,32 @@ public class WalletHost {
                 return true;
             }
             @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
+                if (request.isForMainFrame()) failLoad();
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
+                if (request.isForMainFrame()) failLoad();
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
-                if (url != null && isWalletUrl(Uri.parse(url))) {
+                String expected = walletUrl + (resetSession ? "&reset=1" : "");
+                if (view != web || loadFailed || !expected.equals(url)) return;
+                view.evaluateJavascript("typeof window.__dewebWalletHandler === 'function'", result -> {
+                    if (view != web || loadFailed || ready || !expected.equals(view.getUrl())) return;
+                    if (!"true".equals(result)) { failLoad(); return; }
+                    view.removeCallbacks(loadTimeout);
                     ready = true;
                     if (listener != null) listener.onReady();
                     flush();
-                }
+                });
             }
         });
+        web.postDelayed(loadTimeout, 30000);
         web.clearCache(true);
-        web.loadUrl(WALLET_URL + (resetSession ? "&reset=1" : ""));
+        web.loadUrl(walletUrl + (resetSession ? "&reset=1" : ""));
     }
 
     public void prepare(JSONObject req, Response response) {
@@ -203,9 +255,12 @@ public class WalletHost {
                     return;
                 }
                 if ("accounts".equals(type) || "chain".equals(type) || "open_url".equals(type)
-                        || "membership_changed".equals(type)) {
+                        || "membership_changed".equals(type) || "wallet_reset_done".equals(type)) {
                     if ("open_url".equals(type) && listener != null) {
-                        listener.onOpenUrl(Uri.parse(msg.optString("url")));
+                        try {
+                            Uri uri = Uri.parse(msg.optString("url"));
+                            if (isOkxUri(uri)) listener.onOpenUrl(uri);
+                        } catch (Throwable ignored) {}
                     }
                     if (listener != null) listener.onWalletEvent(type, msg);
                     return;
@@ -239,7 +294,7 @@ public class WalletHost {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
         String path = uri.getPath() == null ? "" : uri.getPath();
-        return scheme.equals("https") && host.equals("appassets.androidplatform.net")
+        return scheme.equals("https") && host.equals(walletHost)
                 && path.startsWith("/assets/wallet/");
     }
 
@@ -254,6 +309,7 @@ public class WalletHost {
     }
 
     public void destroy() {
+        if (web != null) web.removeCallbacks(loadTimeout);
         ready = false;
         queue.clear();
         pending.clear();
