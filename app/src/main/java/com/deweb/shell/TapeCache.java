@@ -13,6 +13,9 @@ import org.json.JSONObject;
 public final class TapeCache {
     private static final String DATA = "tape-main.verified.html";
     private static final String META = "tape-main.verified.json";
+    // Two concurrent verifications (main frame + retry) previously wrote the
+    // same ".tmp" names, so one rename could publish the other's bytes.
+    private static final Object WRITE_LOCK = new Object();
 
     private TapeCache() {}
 
@@ -65,38 +68,46 @@ public final class TapeCache {
 
     public static void writeMeta(Context c, org.json.JSONObject meta) {
         if (meta == null) return;
-        try {
-            TapeCacheHmac.signMeta(meta);
-            File dir = c.getFilesDir();
-            File metaTmp = new File(dir, META + ".tmp");
-            FileOutputStream mo = new FileOutputStream(metaTmp);
-            mo.write(meta.toString().getBytes(StandardCharsets.UTF_8));
-            mo.getFD().sync();
-            mo.close();
-            File metaDst = new File(dir, META);
-            if (!metaTmp.renameTo(metaDst)) metaTmp.delete();
-        } catch (Throwable ignored) {}
+        synchronized (WRITE_LOCK) {
+            try {
+                TapeCacheHmac.signMeta(meta);
+                File dir = c.getFilesDir();
+                File metaTmp = File.createTempFile(META + "-", ".tmp", dir);
+                FileOutputStream mo = new FileOutputStream(metaTmp);
+                mo.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+                mo.getFD().sync();
+                mo.close();
+                File metaDst = new File(dir, META);
+                if (!metaTmp.renameTo(metaDst)) metaTmp.delete();
+            } catch (Throwable ignored) {}
+        }
     }
 
     public static void write(Context c, byte[] bytes, String metaJson) {
-        try {
-            File dir = c.getFilesDir();
-            File tmp = new File(dir, DATA + ".tmp");
-            FileOutputStream out = new FileOutputStream(tmp);
-            out.write(bytes);
-            out.getFD().sync();
-            out.close();
-            File dst = new File(dir, DATA);
-            if (!tmp.renameTo(dst)) { tmp.delete(); return; }
-            org.json.JSONObject meta = new org.json.JSONObject(metaJson == null ? "{}" : metaJson);
-            TapeCacheHmac.sign(meta, bytes);
-            File metaTmp = new File(dir, META + ".tmp");
-            FileOutputStream mo = new FileOutputStream(metaTmp);
-            mo.write(meta.toString().getBytes(StandardCharsets.UTF_8));
-            mo.getFD().sync();
-            mo.close();
-            File metaDst = new File(dir, META);
-            if (!metaTmp.renameTo(metaDst)) metaTmp.delete();
-        } catch (Throwable ignored) {}
+        synchronized (WRITE_LOCK) {
+            File tmp = null;
+            try {
+                File dir = c.getFilesDir();
+                tmp = File.createTempFile(DATA + "-", ".tmp", dir);
+                FileOutputStream out = new FileOutputStream(tmp);
+                out.write(bytes);
+                out.getFD().sync();
+                out.close();
+                File dst = new File(dir, DATA);
+                if (!tmp.renameTo(dst)) { tmp.delete(); return; }
+                tmp = null;
+                org.json.JSONObject meta = new org.json.JSONObject(metaJson == null ? "{}" : metaJson);
+                TapeCacheHmac.sign(meta, bytes);
+                File metaTmp = File.createTempFile(META + "-", ".tmp", dir);
+                FileOutputStream mo = new FileOutputStream(metaTmp);
+                mo.write(meta.toString().getBytes(StandardCharsets.UTF_8));
+                mo.getFD().sync();
+                mo.close();
+                File metaDst = new File(dir, META);
+                if (!metaTmp.renameTo(metaDst)) metaTmp.delete();
+            } catch (Throwable ignored) {
+                if (tmp != null) { try { tmp.delete(); } catch (Throwable ignored2) {} }
+            }
+        }
     }
 }

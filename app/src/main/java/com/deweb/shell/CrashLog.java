@@ -8,27 +8,43 @@ import java.io.PrintWriter;
 
 /** Writes uncaught Java exceptions to app-specific external storage. */
 public final class CrashLog {
+    // Application context only: the uncaught handler lives for the whole
+    // process, so capturing an Activity here would leak every window forever.
+    private static Context appContext;
+    private static boolean installed;
+
     private CrashLog() {}
 
-    public static void install(final Context context) {
+    public static synchronized void install(Context context) {
+        if (appContext == null && context != null) {
+            Context app = context.getApplicationContext();
+            if (app != null) appContext = app;
+        }
+        if (installed) return;
+        installed = true;
         final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
-            try {
-                File dir = context.getExternalFilesDir(null);
-                if (dir == null) dir = context.getFilesDir();
-                File out = new File(dir, "last-crash.txt");
-                java.io.StringWriter sw = new java.io.StringWriter();
-                PrintWriter pw = new PrintWriter(sw);
-                pw.println("thread: " + thread.getName());
-                error.printStackTrace(pw);
-                pw.close();
-                String safe = sanitize(sw.toString());
-                try (FileWriter fw = new FileWriter(out, false)) {
-                    fw.write(safe);
-                }
-            } catch (Throwable ignored) {}
+            Context ctx = appContext;
+            if (ctx != null) {
+                try { write(ctx, thread, error); } catch (Throwable ignored) {}
+            }
             if (previous != null) previous.uncaughtException(thread, error);
         });
+    }
+
+    private static void write(Context context, Thread thread, Throwable error) throws Exception {
+        File dir = context.getExternalFilesDir(null);
+        if (dir == null) dir = context.getFilesDir();
+        File out = new File(dir, "last-crash.txt");
+        java.io.StringWriter sw = new java.io.StringWriter();
+        PrintWriter pw = new PrintWriter(sw);
+        pw.println("thread: " + thread.getName());
+        error.printStackTrace(pw);
+        pw.close();
+        String safe = sanitize(sw.toString());
+        try (FileWriter fw = new FileWriter(out, false)) {
+            fw.write(safe);
+        }
     }
 
     private static String sanitize(String text) {

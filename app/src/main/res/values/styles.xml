@@ -25,6 +25,20 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
     </style>
 
+    <!-- Trampoline activities: invisible, no preview, no animation. -->
+    <style name="DeWebTrampolineTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:colorAccent">#56E6B0</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
     <style name="DeWebAppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:alertDialogTheme">@style/DeWebGlassDialog</item>
     </style>

@@ -1,6 +1,8 @@
 # DeWEB-Desktop Android Shell
 
-Android WebView shell for the DeWEB on-chain Web desktop.
+Android WebView shell for the DeWEB on-chain Web desktop, part of the **TapeOut** ecosystem.
+
+Current release: **Android 443** (`versionCode 443`, `versionName 0.1.0`).
 
 ## What it does
 
@@ -9,6 +11,8 @@ Android WebView shell for the DeWEB on-chain Web desktop.
 - Provides native wallet approval dialogs and per-window screenshot protection.
 - Supports multiple site windows, floating windows, desktop layout memory, and
   Tape-verified on-chain Web loading.
+- Works with the **TapeOut** ecosystem: the Web Desk includes the TapeOut official
+  protocol (`tapeout.net`) and the TapeOut app directory (`tapeout.link`).
 - Update flow is browser-only: the app checks a signed metadata file and opens
   `https://download.dewebdesk.link/`. It does not download or install APKs.
 
@@ -89,3 +93,9 @@ Project code: MIT. See `LICENSE`.
 
 Third-party components, including the vendored `@okxconnect/ui` bundle, retain
 their upstream licenses. See `THIRD_PARTY_NOTICES.md` and `third_party/`.
+
+## TapeOut
+
+DeWEB Desk is built for the TapeOut on-chain ecosystem. The Web Desk includes the
+TapeOut official protocol (`https://tapeout.net/`) and the TapeOut app directory
+(`https://tapeout.link/`), and wallet flows use OKX Connect / OKX Wallet.

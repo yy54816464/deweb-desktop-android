@@ -37,5 +37,20 @@
             android:name=".SiteActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity
+            android:name=".ShortcutSiteActivity"
+            android:exported="false"
+            android:taskAffinity="com.deweb.shell.site"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+        <activity
+            android:name=".ShortcutEntryActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.deweb.shell.shortcut"
+            android:theme="@style/DeWebTrampolineTheme" />
+        <receiver
+            android:name=".PinResultReceiver"
+            android:exported="false" />
     </application>
 </manifest>
